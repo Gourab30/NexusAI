@@ -1,27 +1,76 @@
+
 # NexusAI
-An extensible AI assistant powered by LangChain, Generative AI, RAG and Agentic AI, featuring conversational memory, document intelligence and autonomous tool calling as planned capabilities.
 
+NexusAI is a modular AI assistant built using
+LangChain, LangGraph, Groq and Streamlit.
 
-## Development Progress
+The project aims to develop a ChatGPT-like assistant
+with Generative AI, Agentic AI and RAG capabilities.
 
-### Day 1 - Basic Chatbot
-- Integrated LangChain and Groq LLM.
-- Implemented terminal-based chatbot.
-- Configured environment variables.
+## Current Features
 
-### LangGraph Integration and Persistence
+- LLM-powered conversational chatbot
+- LangGraph-based workflow architecture
+- State management using TypedDict
+- Checkpoint-based persistence using InMemorySaver
+- Context-aware conversational memory
+- Interactive Streamlit interface
+- Real-time response streaming
+- Multiple conversation threads
+- Chat history sidebar
+- Resume previous conversations
+- Automatic conversation titles
+- Independent conversation context
 
-- Graph-based chatbot architecture using LangGraph.
-- Shared conversation state using TypedDict.
-- Message accumulation using add_messages reducer.
-- Checkpoint-based persistence using InMemorySaver.
-- Conversational memory across graph invocations.
-- Thread-based conversation isolation.
-- State and checkpoint history inspection support.
+## Technology Stack
 
-### Current Limitations
+- Python
+- LangChain
+- LangGraph
+- Groq
+- Streamlit
+- python-dotenv
 
-- Conversation checkpoints are stored in RAM.
-- Chat history is lost when the application restarts.
-- Currently uses a single predefined thread ID.
-- Database-backed persistence will be implemented later.
+## Installation
+
+1. Clone the repository.
+2. Create and activate a virtual environment.
+3. Install dependencies:
+
+   pip install -r requirements.txt
+
+4. Create a .env file using .env.example.
+5. Configure your Groq API key and model.
+
+## Run Application
+
+    streamlit run app.py
+
+## Development Roadmap
+
+- [x] Basic LangChain chatbot
+- [x] LangGraph integration
+- [x] Conversational memory
+- [x] Checkpoint-based persistence
+- [x] Streamlit frontend
+- [x] Streaming responses
+- [x] Multiple conversation threads
+- [x] Chat history and resume chat
+- [ ] SQLite database persistence
+- [ ] Rename and delete conversations
+- [ ] Tool calling
+- [ ] Web search integration
+- [ ] Agentic AI workflows
+- [ ] Retrieval-Augmented Generation (RAG)
+- [ ] Agentic RAG
+- [ ] FastAPI backend
+- [ ] Testing and deployment
+
+## Current Limitations
+
+Conversation checkpoints are stored in memory.
+Chat history is lost when the application restarts.
+
+## Learning Reference
+
+CampusX - Generative AI using LangChain
