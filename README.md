@@ -7,44 +7,51 @@ LangChain, LangGraph, Groq and Streamlit.
 The project aims to develop a ChatGPT-like assistant
 with Generative AI, Agentic AI and RAG capabilities.
 
+
 ## Current Features
 
-- LLM-powered conversational chatbot
+### Conversational AI
+- LLM-powered chatbot using Groq
 - LangGraph-based workflow architecture
-- State management using TypedDict
-- Checkpoint-based persistence using InMemorySaver
 - Context-aware conversational memory
-- Interactive Streamlit interface
 - Real-time response streaming
+
+### Conversation Management
 - Multiple conversation threads
 - Chat history sidebar
 - Resume previous conversations
-- Automatic conversation titles
-- Independent conversation context
+- AI-generated conversation titles
+- Rename conversations
+- Delete conversations with confirmation
+- Search conversations by title and message content
+- Case-insensitive keyword search
+- Recently updated conversation ordering
 
-## Technology Stack
+### Database and Persistence
+- SQLite-based persistent checkpoints
+- Automatic conversation history restoration
+- Conversation metadata management
+- CRUD operations using parameterized SQL
+- Existing conversation migration
 
-- Python
-- LangChain
-- LangGraph
-- Groq
-- Streamlit
-- python-dotenv
+### User Interface
+- Interactive Streamlit frontend
+- ChatGPT-inspired conversation interface
+- Conversation action menus
+- Rename and delete dialogs
 
-## Installation
+## Project Structure
 
-1. Clone the repository.
-2. Create and activate a virtual environment.
-3. Install dependencies:
-
-   pip install -r requirements.txt
-
-4. Create a .env file using .env.example.
-5. Configure your Groq API key and model.
-
-## Run Application
-
-    streamlit run app.py
+NexusAI/
+├── chatbot.py
+├── langgraph_chatbot.py
+├── database.py
+├── app.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+├── README.md
+└── LICENSE
 
 ## Development Roadmap
 
@@ -56,21 +63,27 @@ with Generative AI, Agentic AI and RAG capabilities.
 - [x] Streaming responses
 - [x] Multiple conversation threads
 - [x] Chat history and resume chat
-- [ ] SQLite database persistence
-- [ ] Rename and delete conversations
+- [x] SQLite database persistence
+- [x] Rename conversations
+- [x] Delete conversations
+- [x] AI-generated chat titles
+- [x] Search chat history
 - [ ] Tool calling
 - [ ] Web search integration
+- [ ] Conditional edges
 - [ ] Agentic AI workflows
+- [ ] Human-in-the-loop
 - [ ] Retrieval-Augmented Generation (RAG)
 - [ ] Agentic RAG
 - [ ] FastAPI backend
+- [ ] Authentication
 - [ ] Testing and deployment
 
 ## Current Limitations
 
-Conversation checkpoints are stored in memory.
-Chat history is lost when the application restarts.
-
-## Learning Reference
-
-CampusX - Generative AI using LangChain
+- Designed for local single-user usage.
+- Conversation search uses linear scanning.
+- AI title generation requires an additional LLM call.
+- SQLite is used for local persistent storage.
+- Conversation deletion is not yet atomic across
+  metadata and checkpoint operations.

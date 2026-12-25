@@ -2,11 +2,33 @@
 import streamlit as st
 import uuid
 
-from langgraph_chatbot import chatbot
-from langchain_core.messages import HumanMessage, AIMessage
+from langgraph_chatbot import (
+    chatbot,
+    retrieve_all_threads,
+    delete_thread,
+    generate_ai_title
+)
+
+from langchain_core.messages import (
+    HumanMessage,
+    AIMessage
+)
+
+from database import (
+    initialize_database,
+    create_conversation,
+    get_all_conversations,
+    get_conversation,
+    rename_conversation,
+    delete_conversation,
+    update_conversation,
+    update_generated_title,
+    generate_title
+)
 
 
 # 1. Page configuration
+
 st.set_page_config(
     page_title="NexusAI",
     page_icon="🤖",
@@ -21,20 +43,9 @@ def generate_thread_id():
     return str(uuid.uuid4())
 
 
-def add_thread(thread_id):
-
-    if thread_id not in st.session_state["chat_threads"]:
-
-        st.session_state["chat_threads"][thread_id] = "New Chat"
-
-
 def reset_chat():
 
-    thread_id = generate_thread_id()
-
-    st.session_state["thread_id"] = thread_id
-
-    add_thread(thread_id)
+    st.session_state["thread_id"] = generate_thread_id()
 
 
 def load_conversation(thread_id):
@@ -50,21 +61,92 @@ def load_conversation(thread_id):
     return state.values.get("messages", [])
 
 
-def generate_title(user_input):
+# 3. Search conversation history
 
-    title = " ".join(user_input.split())
+def search_conversations(query):
 
-    if len(title) > 35:
-        return title[:35] + "..."
+    conversations = get_all_conversations()
 
-    return title
+    query = query.strip().casefold()
+
+    if not query:
+        return conversations
+
+    results = []
+
+    for thread_id, title in conversations:
+
+        # Search by title
+        if query in title.casefold():
+
+            results.append((thread_id, title))
+
+            continue
+
+        # Search by message content
+        messages = load_conversation(thread_id)
+
+        for message in messages:
+
+            if isinstance(
+                message,
+                (HumanMessage, AIMessage)
+            ):
+
+                content = message.content
+
+                if (
+                    isinstance(content, str)
+                    and query in content.casefold()
+                ):
+
+                    results.append((thread_id, title))
+
+                    break
+
+    return results
 
 
-# 3. Initialize session state
+# 4. Migrate existing conversations
 
-if "chat_threads" not in st.session_state:
+def migrate_existing_conversations():
 
-    st.session_state["chat_threads"] = {}
+    existing_threads = {
+        thread_id
+        for thread_id, title in get_all_conversations()
+    }
+
+    for thread_id in retrieve_all_threads():
+
+        if thread_id in existing_threads:
+            continue
+
+        messages = load_conversation(thread_id)
+
+        for message in messages:
+
+            if isinstance(message, HumanMessage):
+
+                create_conversation(
+                    thread_id,
+                    generate_title(message.content)
+                )
+
+                break
+
+
+# 5. Initialize database
+
+initialize_database()
+
+
+# 6. Initialize session state
+
+if "database_initialized" not in st.session_state:
+
+    migrate_existing_conversations()
+
+    st.session_state["database_initialized"] = True
 
 
 if "thread_id" not in st.session_state:
@@ -72,10 +154,107 @@ if "thread_id" not in st.session_state:
     st.session_state["thread_id"] = generate_thread_id()
 
 
-add_thread(st.session_state["thread_id"])
+# 7. Rename conversation dialog
+
+@st.dialog("Rename Conversation")
+def rename_chat_dialog(thread_id, current_title):
+
+    new_title = st.text_input(
+        "Conversation title",
+        value=current_title,
+        max_chars=100
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        if st.button(
+            "Cancel",
+            use_container_width=True
+        ):
+
+            st.rerun()
+
+    with col2:
+
+        if st.button(
+            "Save",
+            type="primary",
+            use_container_width=True
+        ):
+
+            if new_title.strip():
+
+                rename_conversation(
+                    thread_id,
+                    new_title
+                )
+
+                st.rerun()
+
+            else:
+
+                st.warning("Title cannot be empty.")
 
 
-# 4. Sidebar
+# 8. Delete conversation dialog
+
+@st.dialog("Delete Conversation")
+def delete_chat_dialog(thread_id, title):
+
+    st.warning(
+        "This conversation will be permanently deleted."
+    )
+
+    st.write(f"Conversation: {title}")
+
+    st.caption("This action cannot be undone.")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        if st.button(
+            "Cancel",
+            use_container_width=True
+        ):
+
+            st.rerun()
+
+    with col2:
+
+        if st.button(
+            "Delete",
+            type="primary",
+            use_container_width=True
+        ):
+
+            try:
+
+                delete_thread(thread_id)
+
+                delete_conversation(thread_id)
+
+            except Exception as error:
+
+                st.error(
+                    "Unable to complete deletion. "
+                    "Please try again."
+                )
+
+                print(f"Deletion error: {error}")
+
+            else:
+
+                if st.session_state["thread_id"] == thread_id:
+
+                    reset_chat()
+
+                st.rerun()
+
+
+# 9. Sidebar
 
 with st.sidebar:
 
@@ -83,7 +262,10 @@ with st.sidebar:
 
     st.caption("Your intelligent AI assistant")
 
-    if st.button("➕ New Chat", use_container_width=True):
+    if st.button(
+        "➕ New Chat",
+        use_container_width=True
+    ):
 
         reset_chat()
 
@@ -91,27 +273,83 @@ with st.sidebar:
 
     st.divider()
 
+    # Search chat history
+    search_query = st.text_input(
+        "Search conversations",
+        placeholder="🔍 Search chats...",
+        key="search_query",
+        label_visibility="collapsed"
+    )
+
     st.subheader("Chat History")
 
-    # Display newest conversations first
-    for thread_id, title in reversed(
-        list(st.session_state["chat_threads"].items())
-    ):
+    conversations = search_conversations(
+        search_query
+    )
 
-        if st.button(
-            title,
-            key=f"chat_{thread_id}",
-            use_container_width=True,
-            type=(
-                "primary"
-                if thread_id == st.session_state["thread_id"]
-                else "secondary"
-            )
-        ):
+    if not conversations:
 
-            st.session_state["thread_id"] = thread_id
+        if search_query.strip():
 
-            st.rerun()
+            st.caption("No matching conversations.")
+
+        else:
+
+            st.caption("No conversations yet.")
+
+    elif search_query.strip():
+
+        st.caption(
+            f"{len(conversations)} matching conversations"
+        )
+
+    # Display conversations
+    for thread_id, title in conversations:
+
+        col1, col2 = st.columns([5, 1])
+
+        with col1:
+
+            if st.button(
+                title,
+                key=f"chat_{thread_id}",
+                use_container_width=True,
+                type=(
+                    "primary"
+                    if thread_id == st.session_state["thread_id"]
+                    else "secondary"
+                )
+            ):
+
+                st.session_state["thread_id"] = thread_id
+
+                st.rerun()
+
+        with col2:
+
+            with st.popover("⋯"):
+
+                if st.button(
+                    "✏️ Rename",
+                    key=f"rename_{thread_id}",
+                    use_container_width=True
+                ):
+
+                    rename_chat_dialog(
+                        thread_id,
+                        title
+                    )
+
+                if st.button(
+                    "🗑️ Delete",
+                    key=f"delete_{thread_id}",
+                    use_container_width=True
+                ):
+
+                    delete_chat_dialog(
+                        thread_id,
+                        title
+                    )
 
     st.divider()
 
@@ -121,14 +359,17 @@ with st.sidebar:
     st.write("LangGraph")
     st.write("Groq")
     st.write("Streamlit")
+    st.write("SQLite")
 
     st.divider()
 
     st.success("Conversational Memory Enabled")
     st.success("Streaming Enabled")
+    st.success("SQLite Persistence Enabled")
+    st.success("AI Chat Titles Enabled")
 
 
-# 5. Main interface
+# 10. Main interface
 
 st.title("🤖 NexusAI")
 
@@ -137,14 +378,14 @@ st.caption(
 )
 
 
-# 6. Get active conversation
+# 11. Load active conversation
 
 thread_id = st.session_state["thread_id"]
 
 messages = load_conversation(thread_id)
 
 
-# 7. Display previous messages
+# 12. Display previous messages
 
 for message in messages:
 
@@ -165,19 +406,25 @@ for message in messages:
         st.markdown(message.content)
 
 
-# 8. Take user input
+# 13. Take user input
 
-user_input = st.chat_input("Ask NexusAI anything...")
+user_input = st.chat_input(
+    "Ask NexusAI anything..."
+)
 
 
 if user_input and user_input.strip():
 
-    # Generate title for a new conversation
-    if not messages:
+    # Check whether conversation is new
+    is_new_chat = get_conversation(thread_id) is None
 
-        st.session_state["chat_threads"][thread_id] = (
-            generate_title(user_input)
-        )
+    default_title = generate_title(user_input)
+
+    # Register conversation with fallback title
+    create_conversation(
+        thread_id,
+        default_title
+    )
 
     # Display user message
     with st.chat_message("user"):
@@ -223,5 +470,28 @@ if user_input and user_input.strip():
 
         else:
 
-            # Refresh sidebar title and load saved messages
+            # Generate AI title only for new chats
+            if is_new_chat:
+
+                try:
+
+                    ai_title = generate_ai_title(
+                        user_input
+                    )
+
+                    update_generated_title(
+                        thread_id,
+                        default_title,
+                        ai_title
+                    )
+
+                except Exception as error:
+
+                    # Keep fallback title if generation fails
+                    print(f"Title generation error: {error}")
+
+            # Update conversation activity
+            update_conversation(thread_id)
+
+            # Refresh sidebar
             st.rerun()
