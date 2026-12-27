@@ -5,3 +5,8 @@ langgraph
 streamlit
 langgraph-checkpoint-sqlite
 ddgs
+pypdf
+langchain-text-splitters
+sentence-transformers
+faiss-cpu
+numpy

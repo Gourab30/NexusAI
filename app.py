@@ -1,7 +1,10 @@
-
 import streamlit as st
 import uuid
 import traceback
+import tempfile
+from pathlib import Path
+from document_processor import process_pdf
+from vector_store import build_vector_store, retrieve_context
 
 from langgraph_chatbot import (
     chatbot,
@@ -84,6 +87,94 @@ def display_error(message, error):
         st.exception(error)
 
     traceback.print_exc()
+
+
+# ==================================================
+# PDF DOCUMENT PROCESSING
+# ==================================================
+
+def process_uploaded_pdf(uploaded_file):
+    """Extract and split an uploaded PDF without retaining a disk copy."""
+    original_name = Path(
+        uploaded_file.name.replace("\\", "/")
+    ).name
+
+    with tempfile.TemporaryDirectory() as folder:
+        file_path = Path(folder) / "document.pdf"
+        file_path.write_bytes(uploaded_file.getvalue())
+        chunks = process_pdf(str(file_path))
+
+    if not chunks:
+        raise ValueError("No readable chunks found in this PDF.")
+
+    # Preserve the original PDF name for future citations.
+    for chunk in chunks:
+        chunk.metadata["source"] = original_name
+
+    # Create a semantic retrieval index for this PDF.
+    index = build_vector_store(chunks)
+
+    return {
+        "filename": original_name,
+        "chunks": chunks,
+        "index": index
+    }
+
+
+def render_document_upload(thread_id):
+    """Keep processed document chunks separate for each chat."""
+    st.subheader("Documents")
+
+    uploaded_file = st.file_uploader(
+        "Upload PDF",
+        type=["pdf"],
+        key=f"pdf_upload_{thread_id}"
+    )
+
+    if st.button(
+        "Process Document",
+        key=f"process_pdf_{thread_id}",
+        disabled=uploaded_file is None,
+        use_container_width=True
+    ):
+        try:
+            with st.spinner("Extracting text and creating embeddings..."):
+                result = process_uploaded_pdf(uploaded_file)
+
+            st.session_state["documents_by_thread"][thread_id] = result
+            st.success("PDF is ready for questions!")
+
+        except Exception as error:
+            display_error("Unable to process PDF.", error)
+
+    saved_document = st.session_state["documents_by_thread"].get(
+        thread_id
+    )
+
+    if saved_document is not None:
+        chunks = saved_document["chunks"]
+
+        st.write("Processed file:", saved_document["filename"])
+        st.caption(f"Total chunks: {len(chunks)}")
+
+        with st.expander("Preview first chunk"):
+            st.text(chunks[0].page_content[:800])
+            st.caption(
+                f"Page: {chunks[0].metadata.get('page', 'Unknown')}"
+            )
+
+        if st.button(
+            "Remove Document",
+            key=f"remove_pdf_{thread_id}",
+            use_container_width=True
+        ):
+            st.session_state["documents_by_thread"].pop(thread_id, None)
+            st.rerun()
+
+    st.caption(
+        "Ask a question about the processed PDF in this chat. "
+        "The local document index is retained for this browser session."
+    )
 
 
 # ==================================================
@@ -288,6 +379,11 @@ if "thread_id" not in st.session_state:
     st.session_state["thread_id"] = generate_thread_id()
 
 
+# Temporary document storage, isolated by conversation.
+if "documents_by_thread" not in st.session_state:
+    st.session_state["documents_by_thread"] = {}
+
+
 # ==================================================
 # 8. RENAME CONVERSATION DIALOG
 # ==================================================
@@ -402,6 +498,11 @@ def delete_chat_dialog(thread_id, title):
 
             else:
 
+                # Remove temporary PDF data for the deleted conversation.
+                st.session_state["documents_by_thread"].pop(
+                    thread_id, None
+                )
+
                 if (
                     st.session_state["thread_id"]
                     == thread_id
@@ -436,6 +537,11 @@ with st.sidebar:
         reset_chat()
 
         st.rerun()
+
+    st.divider()
+
+    # PDF upload and processing for the active conversation
+    render_document_upload(st.session_state["thread_id"])
 
     st.divider()
 
@@ -781,13 +887,25 @@ if user_input and user_input.strip():
 
         try:
 
+            # Retrieve the most relevant evidence for the active chat.
+            document = st.session_state["documents_by_thread"].get(
+                thread_id
+            )
+
+            document_context = retrieve_context(
+                user_input,
+                document,
+                k=4
+            )
+
             stream_agent_response(
                 {
                     "messages": [
                         HumanMessage(
                             content=user_input
                         )
-                    ]
+                    ],
+                    "document_context": document_context
                 },
                 thread_id
             )
