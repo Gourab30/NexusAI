@@ -2,9 +2,18 @@ import streamlit as st
 import uuid
 import traceback
 import tempfile
+
 from pathlib import Path
+
 from document_processor import process_pdf
-from vector_store import build_vector_store, retrieve_context
+
+from vector_store import (
+    build_vector_store,
+    retrieve_context,
+    save_document,
+    load_document,
+    remove_document
+)
 
 from langgraph_chatbot import (
     chatbot,
@@ -90,28 +99,50 @@ def display_error(message, error):
 
 
 # ==================================================
-# PDF DOCUMENT PROCESSING
+# 3. PDF PROCESSING
 # ==================================================
 
 def process_uploaded_pdf(uploaded_file):
-    """Extract and split an uploaded PDF without retaining a disk copy."""
+
+    """
+    Extract PDF text, create chunks and generate
+    embeddings using the existing embedding model.
+    """
+
     original_name = Path(
         uploaded_file.name.replace("\\", "/")
     ).name
 
+    # Create temporary PDF file
+
     with tempfile.TemporaryDirectory() as folder:
+
         file_path = Path(folder) / "document.pdf"
-        file_path.write_bytes(uploaded_file.getvalue())
+
+        file_path.write_bytes(
+            uploaded_file.getvalue()
+        )
+
+        # Extract text and split into chunks
+
         chunks = process_pdf(str(file_path))
 
-    if not chunks:
-        raise ValueError("No readable chunks found in this PDF.")
+    # Validate extracted text
 
-    # Preserve the original PDF name for future citations.
+    if not chunks:
+
+        raise ValueError(
+            "No readable text found in this PDF."
+        )
+
+    # Preserve original filename in metadata
+
     for chunk in chunks:
+
         chunk.metadata["source"] = original_name
 
-    # Create a semantic retrieval index for this PDF.
+    # Create FAISS vector index
+
     index = build_vector_store(chunks)
 
     return {
@@ -121,15 +152,36 @@ def process_uploaded_pdf(uploaded_file):
     }
 
 
+# ==================================================
+# 4. PERSISTENT DOCUMENT MANAGEMENT
+# ==================================================
+
 def render_document_upload(thread_id):
-    """Keep processed document chunks separate for each chat."""
-    st.subheader("Documents")
+
+    st.subheader("📄 Documents")
+
+    # Initialize uploader revision
+
+    if "upload_revision" not in st.session_state:
+
+        st.session_state["upload_revision"] = 0
+
+    revision = st.session_state["upload_revision"]
+
+    # PDF uploader
 
     uploaded_file = st.file_uploader(
         "Upload PDF",
         type=["pdf"],
-        key=f"pdf_upload_{thread_id}"
+        key=f"pdf_upload_{thread_id}_{revision}"
     )
+
+    st.caption(
+        "Processing a new PDF replaces the "
+        "current document in this conversation."
+    )
+
+    # Process uploaded document
 
     if st.button(
         "Process Document",
@@ -137,48 +189,148 @@ def render_document_upload(thread_id):
         disabled=uploaded_file is None,
         use_container_width=True
     ):
-        try:
-            with st.spinner("Extracting text and creating embeddings..."):
-                result = process_uploaded_pdf(uploaded_file)
 
-            st.session_state["documents_by_thread"][thread_id] = result
-            st.success("PDF is ready for questions!")
+        try:
+
+            with st.spinner(
+                "Extracting text and creating embeddings..."
+            ):
+
+                result = process_uploaded_pdf(
+                    uploaded_file
+                )
+
+                # Register conversation if it is new
+
+                if get_conversation(thread_id) is None:
+
+                    create_conversation(
+                        thread_id,
+                        generate_title(
+                            result["filename"]
+                        )
+                    )
+
+                # Save document permanently
+
+                save_document(
+                    thread_id,
+                    result
+                )
+
+                # Update conversation activity
+
+                update_conversation(thread_id)
+
+            st.success(
+                "PDF processed and saved successfully!"
+            )
 
         except Exception as error:
-            display_error("Unable to process PDF.", error)
 
-    saved_document = st.session_state["documents_by_thread"].get(
-        thread_id
-    )
+            display_error(
+                "Unable to process or save PDF.",
+                error
+            )
 
-    if saved_document is not None:
-        chunks = saved_document["chunks"]
+    # Automatically restore saved document
 
-        st.write("Processed file:", saved_document["filename"])
-        st.caption(f"Total chunks: {len(chunks)}")
+    document_error = False
+
+    try:
+
+        document = load_document(thread_id)
+
+    except Exception as error:
+
+        document = None
+
+        document_error = True
+
+        display_error(
+            "Unable to restore the saved document. "
+            "Please reprocess or remove it.",
+            error
+        )
+
+    # Display active document information
+
+    if document is not None:
+
+        chunks = document["chunks"]
+
+        st.success("Document ready")
+
+        st.write("Active document")
+
+        st.text(document["filename"])
+
+        st.caption(
+            f"Total chunks: {len(chunks)}"
+        )
+
+        st.caption(
+            "Storage: Persistent local storage"
+        )
+
+        # Preview first chunk
 
         with st.expander("Preview first chunk"):
-            st.text(chunks[0].page_content[:800])
+
+            st.text(
+                chunks[0].page_content[:800]
+            )
+
             st.caption(
                 f"Page: {chunks[0].metadata.get('page', 'Unknown')}"
             )
+
+    # Remove persistent document
+
+    if document is not None or document_error:
 
         if st.button(
             "Remove Document",
             key=f"remove_pdf_{thread_id}",
             use_container_width=True
         ):
-            st.session_state["documents_by_thread"].pop(thread_id, None)
-            st.rerun()
 
-    st.caption(
-        "Ask a question about the processed PDF in this chat. "
-        "The local document index is retained for this browser session."
-    )
+            try:
+
+                remove_document(thread_id)
+
+            except Exception as error:
+
+                display_error(
+                    "Unable to remove document.",
+                    error
+                )
+
+            else:
+
+                # Clear uploaded file widget
+
+                st.session_state["upload_revision"] += 1
+
+                st.rerun()
+
+        st.caption(
+            "Removing a document preserves "
+            "existing conversation messages."
+        )
+
+    else:
+
+        st.caption(
+            "Upload a PDF to ask questions "
+            "about your document."
+        )
+
+    return document, document_error
 
 
 # ==================================================
-# 3. AGENT RESPONSE STREAMING
+# 5. AGENT RESPONSE STREAMING
 # ==================================================
 
 def stream_agent_response(graph_input, thread_id):
@@ -197,7 +349,7 @@ def stream_agent_response(graph_input, thread_id):
             stream_mode=["messages", "updates"]
         ):
 
-            # Stream natural language responses
+            # Stream AI response tokens
 
             if mode == "messages":
 
@@ -221,18 +373,22 @@ def stream_agent_response(graph_input, thread_id):
 
                     yield chunk.content
 
-            # Handle graph execution updates
+            # Track agent execution updates
 
             elif mode == "updates":
 
                 if not isinstance(data, dict):
+
                     continue
 
                 for node_name, update in data.items():
 
+                    # Detect tool requests
+
                     if node_name == "chat_node":
 
                         if not isinstance(update, dict):
+
                             continue
 
                         for message in update.get(
@@ -248,11 +404,15 @@ def stream_agent_response(graph_input, thread_id):
                                     "Using tools..."
                                 )
 
+                    # Tool execution completed
+
                     elif node_name == "tools":
 
                         status.caption(
                             "Generating response..."
                         )
+
+                    # Human approval required
 
                     elif node_name == "__interrupt__":
 
@@ -270,12 +430,11 @@ def stream_agent_response(graph_input, thread_id):
 
     finally:
 
-        # Remove processing indicator
         status.empty()
 
 
 # ==================================================
-# 4. SEARCH CHAT HISTORY
+# 6. SEARCH CONVERSATIONS
 # ==================================================
 
 def search_conversations(query):
@@ -283,6 +442,8 @@ def search_conversations(query):
     conversations = get_all_conversations()
 
     query = query.strip().casefold()
+
+    # Return all conversations if search is empty
 
     if not query:
 
@@ -292,15 +453,17 @@ def search_conversations(query):
 
     for thread_id, title in conversations:
 
-        # Search by conversation title
+        # Search conversation title
 
         if query in title.casefold():
 
-            results.append((thread_id, title))
+            results.append(
+                (thread_id, title)
+            )
 
             continue
 
-        # Search by message content
+        # Search conversation messages
 
         messages = load_conversation(thread_id)
 
@@ -318,7 +481,9 @@ def search_conversations(query):
                     and query in content.casefold()
                 ):
 
-                    results.append((thread_id, title))
+                    results.append(
+                        (thread_id, title)
+                    )
 
                     break
 
@@ -326,13 +491,15 @@ def search_conversations(query):
 
 
 # ==================================================
-# 5. MIGRATE EXISTING CONVERSATIONS
+# 7. MIGRATE EXISTING CONVERSATIONS
 # ==================================================
 
 def migrate_existing_conversations():
 
     existing_threads = {
+
         thread_id
+
         for thread_id, title in get_all_conversations()
     }
 
@@ -357,15 +524,10 @@ def migrate_existing_conversations():
 
 
 # ==================================================
-# 6. INITIALIZE DATABASE
+# 8. DATABASE INITIALIZATION
 # ==================================================
 
 initialize_database()
-
-
-# ==================================================
-# 7. INITIALIZE SESSION STATE
-# ==================================================
 
 if "database_initialized" not in st.session_state:
 
@@ -374,18 +536,22 @@ if "database_initialized" not in st.session_state:
     st.session_state["database_initialized"] = True
 
 
+# ==================================================
+# 9. SESSION STATE INITIALIZATION
+# ==================================================
+
 if "thread_id" not in st.session_state:
 
     st.session_state["thread_id"] = generate_thread_id()
 
 
-# Temporary document storage, isolated by conversation.
-if "documents_by_thread" not in st.session_state:
-    st.session_state["documents_by_thread"] = {}
+if "upload_revision" not in st.session_state:
+
+    st.session_state["upload_revision"] = 0
 
 
 # ==================================================
-# 8. RENAME CONVERSATION DIALOG
+# 10. RENAME CONVERSATION
 # ==================================================
 
 @st.dialog("Rename Conversation")
@@ -403,6 +569,7 @@ def rename_chat_dialog(thread_id, current_title):
 
         if st.button(
             "Cancel",
+            key="cancel_rename",
             use_container_width=True
         ):
 
@@ -412,6 +579,7 @@ def rename_chat_dialog(thread_id, current_title):
 
         if st.button(
             "Save",
+            key="save_rename",
             type="primary",
             use_container_width=True
         ):
@@ -428,7 +596,7 @@ def rename_chat_dialog(thread_id, current_title):
 
                     rename_conversation(
                         thread_id,
-                        new_title
+                        new_title.strip()
                     )
 
                 except Exception as error:
@@ -444,17 +612,20 @@ def rename_chat_dialog(thread_id, current_title):
 
 
 # ==================================================
-# 9. DELETE CONVERSATION DIALOG
+# 11. DELETE CONVERSATION
 # ==================================================
 
 @st.dialog("Delete Conversation")
 def delete_chat_dialog(thread_id, title):
 
     st.warning(
-        "This conversation will be permanently deleted."
+        "This conversation and its saved document "
+        "will be permanently deleted."
     )
 
-    st.write(f"Conversation: {title}")
+    st.write(
+        f"Conversation: {title}"
+    )
 
     st.caption(
         "This action cannot be undone."
@@ -466,6 +637,7 @@ def delete_chat_dialog(thread_id, title):
 
         if st.button(
             "Cancel",
+            key="cancel_delete",
             use_container_width=True
         ):
 
@@ -475,11 +647,16 @@ def delete_chat_dialog(thread_id, title):
 
         if st.button(
             "Delete",
+            key="confirm_delete",
             type="primary",
             use_container_width=True
         ):
 
             try:
+
+                # Delete persistent PDF embeddings
+
+                remove_document(thread_id)
 
                 # Delete LangGraph checkpoints
 
@@ -498,10 +675,7 @@ def delete_chat_dialog(thread_id, title):
 
             else:
 
-                # Remove temporary PDF data for the deleted conversation.
-                st.session_state["documents_by_thread"].pop(
-                    thread_id, None
-                )
+                # Reset active conversation if deleted
 
                 if (
                     st.session_state["thread_id"]
@@ -514,7 +688,7 @@ def delete_chat_dialog(thread_id, title):
 
 
 # ==================================================
-# 10. SIDEBAR
+# 12. SIDEBAR
 # ==================================================
 
 dialog_action = None
@@ -527,7 +701,7 @@ with st.sidebar:
         "Your intelligent AI assistant"
     )
 
-    # New conversation
+    # Create new conversation
 
     if st.button(
         "➕ New Chat",
@@ -540,12 +714,15 @@ with st.sidebar:
 
     st.divider()
 
-    # PDF upload and processing for the active conversation
-    render_document_upload(st.session_state["thread_id"])
+    # Persistent document management
+
+    document, document_error = render_document_upload(
+        st.session_state["thread_id"]
+    )
 
     st.divider()
 
-    # Search chat history
+    # Search conversations
 
     search_query = st.text_input(
         "Search conversations",
@@ -559,6 +736,8 @@ with st.sidebar:
     conversations = search_conversations(
         search_query
     )
+
+    # Empty search results
 
     if not conversations:
 
@@ -592,6 +771,7 @@ with st.sidebar:
                 title,
                 key=f"chat_{chat_id}",
                 use_container_width=True,
+
                 type=(
                     "primary"
                     if chat_id == st.session_state["thread_id"]
@@ -602,6 +782,8 @@ with st.sidebar:
                 st.session_state["thread_id"] = chat_id
 
                 st.rerun()
+
+        # Conversation action menu
 
         with col2:
 
@@ -638,35 +820,62 @@ with st.sidebar:
     with st.expander("Powered By"):
 
         st.write("LangChain")
+
         st.write("LangGraph")
+
         st.write("Groq")
+
         st.write("Streamlit")
+
         st.write("SQLite")
+
         st.write("DDGS")
+
+        st.write("FAISS")
+
+        st.write("Hugging Face")
 
     # Agent capabilities
 
     with st.expander("Agent Capabilities"):
 
         st.write("🧮 Calculator")
+
         st.write("🌐 Web Search")
+
         st.write("🕒 Date and Time")
+
         st.write("📏 Unit Converter")
 
-    # Feature status
+        st.write("📄 PDF Question Answering")
 
-    with st.expander("System Status"):
+        st.write("🔍 Semantic Search")
+
+        st.write("💾 Persistent Documents")
+
+    # Implemented features
+
+    with st.expander("System Features"):
 
         st.success("Conversational Memory")
+
         st.success("Real-time Streaming")
+
         st.success("SQLite Persistence")
+
         st.success("AI-generated Titles")
+
         st.success("Tool Calling")
+
         st.success("Human-in-the-loop")
+
+        st.success("RAG Integration")
+
+        st.success("Persistent Vector Storage")
 
 
 # ==================================================
-# 11. OPEN CONVERSATION DIALOGS
+# 13. HANDLE CONVERSATION DIALOGS
 # ==================================================
 
 if dialog_action is not None:
@@ -689,7 +898,7 @@ if dialog_action is not None:
 
 
 # ==================================================
-# 12. MAIN INTERFACE
+# 14. MAIN CHAT INTERFACE
 # ==================================================
 
 st.title("🤖 NexusAI")
@@ -698,31 +907,35 @@ st.caption(
     "An intelligent agentic AI assistant"
 )
 
-
-# ==================================================
-# 13. LOAD ACTIVE CONVERSATION
-# ==================================================
-
 thread_id = st.session_state["thread_id"]
+
+
+# Display active document
+
+if document is not None:
+
+    st.info(
+        f"📄 Active document: {document['filename']}"
+    )
+
+
+# ==================================================
+# 15. LOAD CONVERSATION HISTORY
+# ==================================================
 
 messages = load_conversation(thread_id)
 
-
-# ==================================================
-# 14. DISPLAY CONVERSATION MESSAGES
-# ==================================================
-
-# Only display user messages and natural language
-# AI responses. Internal tool calls and tool results
-# remain hidden but are preserved in SQLite.
-
 for message in messages:
+
+    # Display human messages
 
     if isinstance(message, HumanMessage):
 
         with st.chat_message("user"):
 
             st.markdown(message.content)
+
+    # Display assistant messages
 
     elif isinstance(message, AIMessage):
 
@@ -734,7 +947,7 @@ for message in messages:
 
 
 # ==================================================
-# 15. HUMAN-IN-THE-LOOP APPROVAL
+# 16. HUMAN-IN-THE-LOOP APPROVAL
 # ==================================================
 
 pending_approval = get_pending_approval(
@@ -752,8 +965,7 @@ if pending_approval is not None:
             "to execute the following tools."
         )
 
-        # Display readable tool information
-        # instead of raw JSON arguments
+        # Display requested tools
 
         for call in pending_approval.get(
             "tool_calls", []
@@ -783,7 +995,9 @@ if pending_approval is not None:
 
                 for key, value in arguments.items():
 
-                    st.write(f"{key}: {value}")
+                    st.write(
+                        f"{key}: {value}"
+                    )
 
         st.caption(
             "Web search queries will be sent "
@@ -791,6 +1005,8 @@ if pending_approval is not None:
         )
 
         col1, col2 = st.columns(2)
+
+        # Approve tool execution
 
         with col1:
 
@@ -801,6 +1017,8 @@ if pending_approval is not None:
                 use_container_width=True
             )
 
+        # Reject tool execution
+
         with col2:
 
             reject = st.button(
@@ -809,7 +1027,7 @@ if pending_approval is not None:
                 use_container_width=True
             )
 
-    # Resume interrupted agent execution
+    # Resume interrupted LangGraph workflow
 
     if approve or reject:
 
@@ -839,41 +1057,74 @@ if pending_approval is not None:
 
                 st.rerun()
 
-        # Prevent new input during this execution
-
         st.stop()
 
 
 # ==================================================
-# 16. USER INPUT
+# 17. USER INPUT
 # ==================================================
 
 user_input = st.chat_input(
     "Ask NexusAI anything...",
-    disabled=pending_approval is not None
+
+    disabled=(
+        pending_approval is not None
+        or document_error
+    )
 )
 
 
+# ==================================================
+# 18. RAG AND AGENT EXECUTION
+# ==================================================
+
 if user_input and user_input.strip():
 
-    # Check whether conversation is new
+    user_input = user_input.strip()
+
+    # Retrieve existing conversation title
+
+    existing_title = dict(
+        get_all_conversations()
+    ).get(thread_id)
+
+    # Check if this is a new conversation
 
     is_new_chat = (
-        get_conversation(thread_id) is None
+
+        existing_title is None
+
+        or (
+
+            not messages
+
+            and document is not None
+
+            and existing_title == generate_title(
+                document["filename"]
+            )
+        )
     )
 
-    # Generate fallback title
+    # Generate fallback conversation title
 
-    default_title = generate_title(
-        user_input
+    default_title = (
+
+        existing_title
+
+        if existing_title is not None
+
+        else generate_title(user_input)
     )
 
-    # Register conversation metadata
+    # Register new conversation
 
-    create_conversation(
-        thread_id,
-        default_title
-    )
+    if existing_title is None:
+
+        create_conversation(
+            thread_id,
+            default_title
+        )
 
     # Display user message
 
@@ -887,16 +1138,16 @@ if user_input and user_input.strip():
 
         try:
 
-            # Retrieve the most relevant evidence for the active chat.
-            document = st.session_state["documents_by_thread"].get(
-                thread_id
-            )
+            # Retrieve relevant document chunks
 
             document_context = retrieve_context(
                 user_input,
                 document,
                 k=4
             )
+
+            # Send user message and retrieved context
+            # to the LangGraph workflow
 
             stream_agent_response(
                 {
@@ -905,8 +1156,10 @@ if user_input and user_input.strip():
                             content=user_input
                         )
                     ],
+
                     "document_context": document_context
                 },
+
                 thread_id
             )
 
@@ -919,7 +1172,7 @@ if user_input and user_input.strip():
 
         else:
 
-            # Generate AI title for new conversations
+            # Generate AI conversation title
 
             if is_new_chat:
 
@@ -945,6 +1198,6 @@ if user_input and user_input.strip():
 
             update_conversation(thread_id)
 
-            # Refresh interface
+            # Refresh Streamlit interface
 
             st.rerun()

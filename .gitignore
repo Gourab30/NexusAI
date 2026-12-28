@@ -25,3 +25,6 @@ __pycache__/
 *.sqlite-shm
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Persistent RAG vector storage
+vector_db/
