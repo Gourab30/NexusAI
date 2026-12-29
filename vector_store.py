@@ -339,3 +339,281 @@ def remove_document(thread_id):
     path = document_path(thread_id)
 
     path.unlink(missing_ok=True)
+# ==================================================
+# 10. GROUP CHUNKS BY DOCUMENT
+# ==================================================
+
+def sources(doc):
+
+    groups = {}
+
+    if doc:
+
+        for i, chunk in enumerate(doc["chunks"]):
+
+            name = (
+                chunk.metadata.get("source")
+                or doc["filename"]
+            )
+
+            groups.setdefault(name, []).append(i)
+
+    return groups
+
+
+# ==================================================
+# 11. CREATE INDEX FROM SELECTED CHUNKS
+# ==================================================
+
+def subset(doc, rows):
+
+    if not rows:
+
+        raise ValueError("No chunks selected.")
+
+    chunks = [
+        doc["chunks"][i]
+        for i in rows
+    ]
+
+    # Reuse existing embeddings
+
+    vectors = np.stack([
+        doc["index"].reconstruct(i)
+        for i in rows
+    ])
+
+    # Build FAISS index
+
+    index = faiss.IndexFlatIP(
+        vectors.shape[1]
+    )
+
+    index.add(vectors)
+
+    return {
+        "filename": chunks[0].metadata["source"],
+        "chunks": chunks,
+        "index": index
+    }
+
+
+# ==================================================
+# 12. COMBINE MULTIPLE DOCUMENTS
+# ==================================================
+
+def combine(old, new):
+
+    # First document in conversation
+
+    if not old:
+
+        return new
+
+    # Combine existing and new chunks
+
+    chunks = old["chunks"] + new["chunks"]
+
+    # Validate embedding dimensions
+
+    if old["index"].d != new["index"].d:
+
+        raise ValueError(
+            "Embedding dimensions do not match."
+        )
+
+    # Create combined FAISS index
+
+    index = faiss.IndexFlatIP(
+        old["index"].d
+    )
+
+    # Reuse embeddings from both documents
+
+    for part in (old, new):
+
+        src = part["index"]
+
+        vectors = src.reconstruct_n(
+            0,
+            src.ntotal
+        )
+
+        index.add(vectors)
+
+    return {
+        "filename": old["filename"],
+        "chunks": chunks,
+        "index": index
+    }
+
+
+# ==================================================
+# 13. ADD DOCUMENT TO CONVERSATION
+# ==================================================
+
+def add_document(thread_id, new_document):
+
+    existing_document = load_document(thread_id)
+
+    existing_names = sources(existing_document)
+
+    new_filename = new_document["filename"]
+
+    # Prevent duplicate filenames
+
+    if new_filename.casefold() in {
+        name.casefold()
+        for name in existing_names
+    }:
+
+        raise ValueError(
+            f"{new_filename} already exists."
+        )
+
+    # Combine document indexes
+
+    combined_document = combine(
+        existing_document,
+        new_document
+    )
+
+    # Save updated index
+
+    save_document(
+        thread_id,
+        combined_document
+    )
+
+    return combined_document
+
+
+# ==================================================
+# 14. REMOVE INDIVIDUAL DOCUMENT
+# ==================================================
+
+def remove_single_document(thread_id, filename):
+
+    document = load_document(thread_id)
+
+    if document is None:
+
+        return
+
+    groups = sources(document)
+
+    if filename not in groups:
+
+        raise ValueError("Document not found.")
+
+    # Identify chunks belonging to selected PDF
+
+    remove_rows = set(groups[filename])
+
+    # Keep chunks from remaining PDFs
+
+    remaining_rows = [
+
+        i
+
+        for i in range(len(document["chunks"]))
+
+        if i not in remove_rows
+    ]
+
+    # Delete entire index if no PDFs remain
+
+    if not remaining_rows:
+
+        remove_document(thread_id)
+
+        return
+
+    # Rebuild index without removed document
+
+    updated_document = subset(
+        document,
+        remaining_rows
+    )
+
+    # Save updated index
+
+    save_document(
+        thread_id,
+        updated_document
+    )
+
+
+# ==================================================
+# 15. MULTI-DOCUMENT RETRIEVAL
+# ==================================================
+
+def multi_context(query, doc, selected):
+
+    # Normal semantic search across all PDFs
+
+    if not doc or not selected:
+
+        return retrieve_context(
+            query,
+            doc,
+            k=4
+        )
+
+    # Group chunks by source filename
+
+    groups = sources(doc)
+
+    # Generate query embedding only once
+
+    vector = embed_texts([query])
+
+    results = []
+
+    # Retrieve evidence from each selected PDF
+
+    for name in selected:
+
+        rows = groups[name]
+
+        part = subset(doc, rows)
+
+        # Retrieve top two chunks per document
+
+        scores, positions = part["index"].search(
+            vector,
+            min(2, len(rows))
+        )
+
+        for score, pos in zip(
+            scores[0],
+            positions[0]
+        ):
+
+            if pos < 0:
+
+                continue
+
+            chunk = part["chunks"][int(pos)]
+
+            results.append({
+
+                "source": name,
+
+                "page": chunk.metadata.get(
+                    "page",
+                    "Unknown"
+                ),
+
+                "content": chunk.page_content,
+
+                "similarity": round(
+                    float(score),
+                    4
+                )
+            })
+
+    return json.dumps(
+        results,
+        ensure_ascii=False
+    )
