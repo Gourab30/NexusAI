@@ -13,9 +13,10 @@ from vector_store import (
     remove_document,
     sources,
     add_document,
-    remove_single_document,
-    multi_context
+    remove_single_document
 )
+
+from hybrid_search import hybrid_context
 
 from langgraph_chatbot import (
     chatbot,
@@ -680,6 +681,9 @@ with st.sidebar:
         st.write("📄 Multi-PDF questions and comparisons")
         st.write("🔍 Semantic Search")
         st.write("💾 Persistent Documents")
+        st.write("🔎 Hybrid Search")
+        st.write("📝 BM25 Keyword Search")
+        st.write("🔀 Reciprocal Rank Fusion")
     # Implemented features
     with st.expander("System Features"):
         st.success("Conversational Memory")
@@ -690,6 +694,7 @@ with st.sidebar:
         st.success("Human-in-the-loop")
         st.success("Multi-document RAG")
         st.success("Persistent Vector Storage")
+        st.success("Hybrid Retrieval")
 
 
 # ==================================================
@@ -881,8 +886,8 @@ if user_input and user_input.strip():
     # Execute agent workflow
     with st.chat_message("assistant"):
         try:
-            # Retrieve relevant document chunks
-            document_context = multi_context(
+            # Hybrid retrieval using BM25 and FAISS
+            document_context = hybrid_context(
                 user_input,
                 document,
                 selected_documents

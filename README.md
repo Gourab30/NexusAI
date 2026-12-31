@@ -1,6 +1,6 @@
 # NexusAI
 
-NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and FAISS to find relevant passages.
+NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and **hybrid search (BM25 + FAISS)** to find relevant passages.
 
 **Upload your notes once, then return to the same chat after a restart.** Each conversation has its own saved documents. You can add a PDF later without rebuilding embeddings for the others.
 
@@ -25,7 +25,7 @@ NexusAI asks the model to cite filenames and PDF page numbers. Check important c
 
 ## Quick start
 
-You need Python, Git and a Groq API key. These commands use PowerShell in VS Code.
+You need Python 3.10 or newer, Git and a Groq API key. These commands use PowerShell in VS Code.
 
 ### 1. Set up the project
 
@@ -81,31 +81,33 @@ Open the local URL shown in the terminal, usually [localhost:8501](http://localh
 
 Duplicate detection compares filenames without matching capitalization. A newer file with the same name is skipped. Remove the previous version before processing its replacement. Identical content under a different filename can be added twice.
 
-## How retrieval works
+## How hybrid search works
 
-NexusAI uses retrieval-augmented generation (RAG). It searches the current chat’s documents and sends the retrieved passages to the language model with the question.
+NexusAI searches the saved PDF text in two ways. BM25 finds terms such as a course code, while FAISS can find passages that express a related idea in different words. The app combines both rankings before sending excerpts to Groq.
+
+For example, ask *“What does PCCAIML602 cover about learning from errors?”* BM25 can find the exact course code. FAISS can bring in a passage about backpropagation even if it uses different wording.
 
 ```mermaid
 flowchart TD
-    A[New PDFs] --> B[Extract text and split by page]
-    B --> C[Embed new chunks with MiniLM]
-    C --> D[Combine with saved vectors for this chat]
-    D --> E[Save text, metadata and vectors locally]
-    E --> F[Restore FAISS index]
-    G[User question] --> H[Embed question once]
-    H --> I{PDFs selected?}
-    F --> I
-    I -->|No| J[Top four chunks across the chat]
-    I -->|Yes| K[Top two chunks per selected PDF]
-    J --> L[LangGraph and Groq]
-    K --> L
-    L --> M[Stream answer in Streamlit]
+    A[Question and current chat] --> B{PDFs available?}
+    B -->|No| C[LangGraph and Groq]
+    B -->|Yes| D[Search all PDFs together or each selected PDF separately]
+    D --> E[BM25 keyword ranking]
+    D --> F[FAISS semantic ranking]
+    E --> G[Reciprocal Rank Fusion]
+    F --> G
+    G --> H[Passages with filename and page]
+    H --> C
+    C --> I[Stream answer in Streamlit]
 ```
 
-- **Extraction** uses pypdf and preserves the original filename and page number. LangChain splits text into chunks of up to 1,000 characters with a target overlap of 150 characters.
-- **Embeddings** come from `sentence-transformers/all-MiniLM-L6-v2`. Each chunk becomes a normalized 384-dimensional vector.
-- **Search** uses FAISS `IndexFlatIP`. With normalized vectors, the inner product gives cosine similarity. Each chunk keeps its source filename and page number.
-- **Persistence** uses the conversation ID to locate a compressed NumPy archive. Reopening the chat restores its FAISS index from saved vectors. Adding or removing a file reuses embeddings for the remaining PDFs.
+### From upload to answer
+
+1. **Process the PDFs.** pypdf extracts text by page. LangChain creates chunks of up to 1,000 characters with a target overlap of 150 characters. Each chunk keeps its filename and page number.
+2. **Save and reuse embeddings.** `sentence-transformers/all-MiniLM-L6-v2` produces normalized 384-dimensional vectors. The app restores the FAISS index from the chat’s saved archive. Existing PDFs need no re-upload for hybrid search.
+3. **Rank passages.** The app embeds each question once. FAISS uses inner product on normalized vectors for semantic similarity. BM25 scores matching terms in the saved text. Each search contributes up to 20 candidates per ranking.
+4. **Combine rankings.** Reciprocal Rank Fusion (RRF) adds `1 / (60 + rank)` for each list where a passage appears. Ranks start at 1. A passage that ranks well in both lists can move ahead of a semantic match alone. If no keywords match, the FAISS order is preserved.
+5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. Each result includes the text, filename, page, chunk ID and `rrf_score`. The score is for ordering passages. It does not measure answer accuracy.
 
 ## Storage and privacy
 
@@ -143,6 +145,7 @@ NexusAI/
 ├── tools.py               # Calculator, web search, time and conversion tools
 ├── document_processor.py  # PDF extraction and text splitting
 ├── vector_store.py        # Multi-PDF indexing, selection and retrieval
+├── hybrid_search.py       # BM25, FAISS and Reciprocal Rank Fusion
 ├── requirements.txt       # Python dependencies
 ├── .env.example           # Configuration template
 ├── .gitignore
@@ -152,9 +155,39 @@ NexusAI/
 
 The app creates `vector_db/` automatically when you save your first PDF.
 
+## Test hybrid ranking
+
+Run this block in PowerShell from the project folder with the virtual environment active. It uses two sample passages and a fixed vector, so the semantic ranking stays the same. The first query has no keyword match. The second matches a course code on page 2. This isolates the effect of BM25 and RRF without calling Groq or loading a PDF.
+
+```powershell
+@'
+from types import SimpleNamespace
+import faiss
+import numpy as np
+from hybrid_search import search_part
+
+texts = ["Introduction to neural networks", "PCCAIML602 covers deep learning"]
+chunks = [SimpleNamespace(page_content=t, metadata={"page": i})
+          for i, t in enumerate(texts, 1)]
+index = faiss.IndexFlatIP(2)
+index.add(np.array([[1, 0], [0, 1]], dtype="float32"))
+doc = {"filename": "notes.pdf", "index": index, "chunks": chunks}
+vector = np.array([[1, 0]], dtype="float32")
+
+def top_page(query):
+    return search_part(query, vector, doc, 1)[0]["page"]
+
+assert top_page("unmatched") == 1
+assert top_page("PCCAIML602") == 2
+print("PASS - keyword match moved page 2 to first place")
+'@ | python -
+```
+
+Expected output is `PASS - keyword match moved page 2 to first place`. This checks ranking on a controlled example. To check the app itself, run the PDF tests below.
+
 ## Test persistence and document selection
 
-Use two sample PDFs with distinct facts that you can verify.
+Use two sample PDFs with distinct facts you can verify. Try one question about an exact identifier and another that paraphrases the source. Check the cited pages for both.
 
 1. Process both PDFs in one chat. Check that **Saved Documents** lists both filenames.
 2. Select one PDF and ask about a fact it contains. Then select both and ask for a comparison with page references.
@@ -174,7 +207,7 @@ Use two sample PDFs with distinct facts that you can verify.
 
 ## Limitations and roadmap
 
-NexusAI is designed for local, single-user use. Chat search scans stored messages. Larger document collections take longer to restore, and selecting more files increases the amount of text sent to Groq. AI-generated titles require an extra model call.
+NexusAI is designed for local, single-user use. Chat search scans stored messages. BM25 recalculates word counts for each query, which can slow searches over large collections. Larger document collections take longer to restore, and selecting more files increases the amount of text sent to Groq. AI-generated titles require an extra model call.
 
 ### Implemented
 
@@ -183,17 +216,14 @@ NexusAI is designed for local, single-user use. Chat search scans stored message
 - [x] Multiple PDFs per conversation with persistent FAISS retrieval
 - [x] Filename duplicate checks and individual document removal
 - [x] Selected-document comparisons with model-generated filename and page references
+- [x] Hybrid search with BM25, FAISS and Reciprocal Rank Fusion
 
 ### Planned
 
-- [ ] Hybrid search with BM25 and FAISS
-- [ ] Reranking and retrieval evaluation
+- [ ] Cross-encoder reranking and retrieval evaluation
 - [ ] Automated citation checks against retrieved passages
 - [ ] Agentic retrieval and corrective RAG
 - [ ] Automated retrieval and persistence tests
 - [ ] FastAPI backend and user authentication
 - [ ] Docker packaging and deployment
 
-## License
-
-Released under the [MIT License](LICENSE).
