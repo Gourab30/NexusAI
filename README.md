@@ -227,3 +227,4 @@ NexusAI is designed for local, single-user use. Chat search scans stored message
 - [ ] FastAPI backend and user authentication
 - [ ] Docker packaging and deployment
 
+l

@@ -1,5 +1,6 @@
 import streamlit as st
 import uuid
+import re
 import traceback
 import tempfile
 
@@ -17,6 +18,7 @@ from vector_store import (
 )
 
 from hybrid_search import hybrid_context
+from citation_checker import METADATA_KEY, prepare_evidence, preview_index, source_previews
 
 from langgraph_chatbot import (
     chatbot,
@@ -52,9 +54,74 @@ from database import (
 
 st.set_page_config(
     page_title="NexusAI",
-    page_icon="🤖",
+    page_icon=":material/chat_bubble_outline:",
     layout="centered"
 )
+
+# Small layout changes. Colours follow Streamlit's light or dark theme.
+st.html("""
+<style>
+    [data-testid="stMainBlockContainer"] {
+        max-width: 53rem;
+        padding-top: 4rem;
+    }
+    [data-testid="stBottomBlockContainer"] { max-width: 53rem; }
+    [data-testid="stSidebarUserContent"] { padding-top: 0; }
+    [data-testid="stSidebar"] hr { margin-block: 0.25rem; }
+    [data-testid="stSidebarHeader"] { height: 3.5rem; }
+    [data-testid="stAppDeployButton"] { display: none; }
+
+    .st-key-new_chat button {
+        background: #285ec3;
+        border-color: #285ec3;
+        color: white;
+        height: 2.6rem;
+    }
+    .st-key-new_chat button:hover { background: #214fa6; color: white; }
+
+    /* Keep the chat title and its three-dot menu on the same row. */
+    .st-key-history [data-testid="stColumn"]:first-child {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+    .st-key-history [data-testid="stColumn"]:last-child {
+        flex: 0 0 2rem;
+        min-width: 2rem;
+    }
+    .st-key-history button {
+        background: transparent;
+        border: none;
+        text-align: left;
+        padding: 0.4rem 0.5rem;
+        min-height: 2.3rem;
+    }
+    .st-key-history button > div { width: 100%; justify-content: flex-start; }
+    .st-key-history button p { font-size: 0.91rem; }
+    .st-key-history [data-testid="stPopoverButton"] { padding: 0; }
+    .st-key-history [data-testid="stPopoverButton"] > div { justify-content: center; }
+    .st-key-history [data-testid="stPopoverButton"] p { font-size: 1.25rem; }
+    .st-key-history [data-testid="stPopoverButton"] [aria-hidden="true"] {
+        display: none;
+    }
+    .st-key-history [data-testid="stHorizontalBlock"] { border-radius: 8px; }
+    .st-key-history [data-testid="stHorizontalBlock"]:hover,
+    .st-key-history [data-testid="stHorizontalBlock"]:has([class*="st-key-active_"]) {
+        background: rgba(100, 138, 201, 0.15);
+    }
+    .st-key-start { padding-top: clamp(1rem, 22vh, 13rem); }
+    .st-key-start h1 { font-size: 2.2rem; padding-bottom: 0.4rem; }
+    [data-testid="stChatInput"] > div { border-radius: 16px; }
+    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+        background: rgba(100, 138, 201, 0.13);
+        border-radius: 14px;
+        padding: 0.9rem 1rem;
+    }
+    @media (max-width: 640px) {
+        .st-key-start { padding-top: 14vh; }
+        [data-testid="stMainBlockContainer"] { padding-inline: 1rem; }
+    }
+</style>
+""")
 
 
 # ==================================================
@@ -67,6 +134,7 @@ def generate_thread_id():
 
 def reset_chat():
     st.session_state["thread_id"] = generate_thread_id()
+    st.session_state["search_query"] = ""
 
 
 def get_config(thread_id):
@@ -90,6 +158,45 @@ def display_error(message, error):
     with st.expander("Error details"):
         st.exception(error)
     traceback.print_exc()
+
+
+def show_pdf_sources(report, index):
+    """Display only the references checked when this reply was generated."""
+    if not report:
+        return  # Plain chat or a reply saved before citation checking.
+
+    if report["invalid"]:
+        st.warning("These PDF references could not be matched to the retrieved pages.")
+        for label in report["invalid"]:
+            st.text(label)
+
+    matches = report["matched"]
+    if not matches:
+        receipts = report.get("retrieved", [])
+        if receipts:
+            with st.expander("Retrieved pages (no matching citation)"):
+                st.caption("These passages went to the model. The answer did not cite them correctly.")
+                for page in receipts:
+                    st.text(page)
+        elif not report["invalid"]:
+            st.caption("No PDF citation in this reply.")
+        return
+
+    with st.expander(f"PDF sources ({len(matches)})", icon=":material/menu_book:"):
+        st.caption(
+            "These pages were retrieved for this answer. "
+            "Check the passages below to see whether they support the claims."
+        )
+        for i, reference in enumerate(matches):
+            if i:
+                st.divider()
+            st.text(f"{reference['source']} · Page {reference['page']}")
+            for text in source_previews(reference, index):
+                if text is None:
+                    st.caption("The original passage is no longer available in this chat.")
+                else:
+                    # Show the extracted PDF as text, never as HTML or Markdown.
+                    st.text(text)
 
 
 # ==================================================
@@ -132,196 +239,129 @@ def process_uploaded_pdf(uploaded_file):
 # 4. MULTI-DOCUMENT MANAGEMENT
 # ==================================================
 
-def render_document_upload(thread_id):
-    st.subheader("📄 Documents")
-    if "upload_revision" not in st.session_state:
-        st.session_state["upload_revision"] = 0
+def render_document_upload(thread_id, locked=False):
     revision = st.session_state["upload_revision"]
     document_error = False
     selected_documents = []
-    # Restore saved PDFs
+
     try:
         document = load_document(thread_id)
     except Exception as error:
         document = None
         document_error = True
-        display_error(
-            "Unable to restore saved documents.",
-            error
-        )
-    # Multiple PDF uploader
+        display_error("Unable to restore saved documents.", error)
+
     uploaded_files = st.file_uploader(
         "Upload PDFs",
         type=["pdf"],
         accept_multiple_files=True,
-        key=f"pdf_upload_{thread_id}_{revision}"
+        key=f"pdf_upload_{thread_id}_{revision}",
+        disabled=document_error or locked
     )
-    # Process multiple PDFs
-    if st.button(
-        "Process Documents",
+
+    if uploaded_files and st.button(
+        "Process documents",
         key=f"process_pdf_{thread_id}",
-        disabled=not uploaded_files or document_error,
-        use_container_width=True
+        disabled=document_error or locked,
+        width="stretch"
     ):
         progress = st.progress(0)
-        total_files = len(uploaded_files)
-        processed_count = 0
-        for i, uploaded_file in enumerate(
-            uploaded_files
-        ):
+        saved = 0
+
+        for i, uploaded_file in enumerate(uploaded_files):
             try:
-                existing_names = sources(document)
-                filename = Path(
-                    uploaded_file.name.replace("\\", "/")
-                ).name
-                # Duplicate filename detection
-                if filename.casefold() in {
-                    name.casefold()
-                    for name in existing_names
-                }:
-                    st.warning(
-                        f"Skipped duplicate: {filename}"
-                    )
+                filename = Path(uploaded_file.name.replace("\\", "/")).name
+                existing = {name.casefold() for name in sources(document)}
+
+                if filename.casefold() in existing:
+                    st.caption(f"Already saved · {filename}")
                     continue
-                with st.spinner(
-                    f"Processing {filename}..."
-                ):
-                    result = process_uploaded_pdf(
-                        uploaded_file
-                    )
-                    # Register new conversation
+
+                with st.spinner(f"Processing {filename}..."):
+                    result = process_uploaded_pdf(uploaded_file)
+
                     if get_conversation(thread_id) is None:
-                        create_conversation(
-                            thread_id,
-                            generate_title(filename)
-                        )
-                    # Add PDF to persistent storage
-                    document = add_document(
-                        thread_id,
-                        result
-                    )
+                        create_conversation(thread_id, generate_title(filename))
+
+                    document = add_document(thread_id, result)
                     update_conversation(thread_id)
-                    processed_count += 1
+                    saved += 1
+
             except Exception as error:
-                display_error(
-                    f"Unable to process {uploaded_file.name}",
-                    error
-                )
+                display_error(f"Unable to process {uploaded_file.name}", error)
             finally:
-                progress.progress(
-                    (i + 1) / total_files
-                )
-        if processed_count:
-            st.success(
-                f"{processed_count} PDF(s) added successfully!"
-            )
-    # Display document information
+                progress.progress((i + 1) / len(uploaded_files))
+
+        progress.empty()
+        if saved:
+            if saved == len(uploaded_files):
+                # Clear the upload widget after saving all files.
+                st.session_state["upload_revision"] += 1
+                st.session_state["saved_count"] = saved
+                st.rerun()
+            st.caption(f"Saved {saved} of {len(uploaded_files)} files.")
+
     if document is not None:
         groups = sources(document)
-        st.divider()
-        st.subheader("Saved Documents")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric(
-                "PDFs",
-                len(groups)
+        count = len(groups)
+        label = "PDF" if count == 1 else "PDFs"
+        chunk_count = len(document["chunks"])
+        unit = "chunk" if chunk_count == 1 else "chunks"
+        st.caption(f"{count} {label} · {chunk_count} {unit}")
+
+        if count > 1:
+            selected_documents = st.multiselect(
+                "Search or compare",
+                options=list(groups),
+                placeholder="All PDFs",
+                key=f"selected_{thread_id}_{revision}",
+                help="Leave empty to search all PDFs. Choose two or more to compare them.",
+                disabled=locked
             )
-        with col2:
-            st.metric(
-                "Chunks",
-                len(document["chunks"])
-            )
-        # Display individual PDFs
-        for filename, rows in groups.items():
-            with st.expander(f"📄 {filename}"):
-                st.caption(
-                    f"Total chunks: {len(rows)}"
-                )
-                first_chunk = document["chunks"][
-                    rows[0]
-                ]
-                st.caption("Preview")
-                st.text(
-                    first_chunk.page_content[:400]
-                )
-                st.caption(
-                    f"Page: {first_chunk.metadata.get('page', 'Unknown')}"
-                )
-                # Individual document deletion
-                if st.button(
-                    "🗑️ Remove PDF",
-                    key=f"remove_{thread_id}_{filename}",
-                    use_container_width=True
-                ):
-                    try:
-                        remove_single_document(
-                            thread_id,
-                            filename
-                        )
-                    except Exception as error:
-                        display_error(
-                            "Unable to remove PDF.",
-                            error
-                        )
-                    else:
-                        st.session_state[
-                            "upload_revision"
-                        ] += 1
-                        st.rerun()
-        st.divider()
-        # Select PDFs for focused retrieval
-        st.subheader("Document Selection")
-        selected_documents = st.multiselect(
-            "Select PDFs to search or compare",
-            options=list(groups.keys()),
-            default=[],
-            key=f"selected_{thread_id}_{revision}"
+
+        # Show one preview at a time to keep the sidebar short.
+        preview_name = st.selectbox(
+            "Preview a PDF",
+            options=list(groups),
+            key=f"preview_{thread_id}_{revision}"
         )
-        if selected_documents:
-            st.caption(
-                f"Searching {len(selected_documents)} selected PDF(s)."
-            )
-        else:
-            st.caption(
-                "Searching across all saved PDFs."
-            )
-        st.caption(
-            "Select two or more PDFs to compare them."
-        )
-    # Remove all documents
-    if document is not None or document_error:
-        st.divider()
-        with st.popover("Remove All Documents"):
-            st.warning(
-                "All saved PDFs in this conversation "
-                "will be removed."
-            )
-            if st.button(
-                "Confirm Removal",
-                key=f"clear_all_{thread_id}",
-                use_container_width=True
-            ):
+        rows = groups[preview_name]
+        first_chunk = document["chunks"][rows[0]]
+
+        with st.popover("Preview", icon=":material/visibility:", width="stretch"):
+            st.text(preview_name)
+            page = first_chunk.metadata.get("page", "Unknown")
+            st.caption(f"Page {page} · First of {len(rows)} text sections" if len(rows) > 1
+                       else f"Page {page}")
+            st.text(first_chunk.page_content[:650])
+
+        with st.popover("Remove PDF", icon=":material/delete_outline:",
+                        width="stretch", disabled=locked):
+            st.write("Remove this PDF from the chat?")
+            st.text(preview_name)
+            if st.button("Remove", key=f"remove_{thread_id}", width="stretch"):
+                try:
+                    remove_single_document(thread_id, preview_name)
+                except Exception as error:
+                    display_error("Unable to remove PDF.", error)
+                else:
+                    st.session_state["upload_revision"] += 1
+                    st.rerun()
+
+    if document_error or (document and len(sources(document)) > 1):
+        with st.popover("Remove all documents", width="stretch", disabled=locked):
+            st.warning("All saved PDFs in this chat will be removed. Messages will stay.")
+            if st.button("Confirm removal", key=f"clear_all_{thread_id}", width="stretch"):
                 try:
                     remove_document(thread_id)
                 except Exception as error:
-                    display_error(
-                        "Unable to remove documents.",
-                        error
-                    )
+                    display_error("Unable to remove documents.", error)
                 else:
-                    st.session_state[
-                        "upload_revision"
-                    ] += 1
+                    st.session_state["upload_revision"] += 1
                     st.rerun()
-    else:
-        st.caption(
-            "Upload one or more PDFs to get started."
-        )
-    return (
-        document,
-        document_error,
-        selected_documents
-    )
+
+    return document, document_error, selected_documents
+
 
 # ==================================================
 # 5. AGENT RESPONSE STREAMING
@@ -491,7 +531,7 @@ def rename_chat_dialog(thread_id, current_title):
         if st.button(
             "Cancel",
             key="cancel_rename",
-            use_container_width=True
+            width="stretch"
         ):
             st.rerun()
     with col2:
@@ -499,7 +539,7 @@ def rename_chat_dialog(thread_id, current_title):
             "Save",
             key="save_rename",
             type="primary",
-            use_container_width=True
+            width="stretch"
         ):
             if not new_title.strip():
                 st.warning(
@@ -541,7 +581,7 @@ def delete_chat_dialog(thread_id, title):
         if st.button(
             "Cancel",
             key="cancel_delete",
-            use_container_width=True
+            width="stretch"
         ):
             st.rerun()
     with col2:
@@ -549,7 +589,7 @@ def delete_chat_dialog(thread_id, title):
             "Delete",
             key="confirm_delete",
             type="primary",
-            use_container_width=True
+            width="stretch"
         ):
             try:
                 # Delete persistent PDF embeddings
@@ -569,7 +609,7 @@ def delete_chat_dialog(thread_id, title):
                     st.session_state["thread_id"]
                     == thread_id
                 ):
-                    reset_chat()
+                    st.session_state["thread_id"] = generate_thread_id()
                 st.rerun()
 
 
@@ -577,124 +617,81 @@ def delete_chat_dialog(thread_id, title):
 # 12. SIDEBAR
 # ==================================================
 
+thread_id = st.session_state["thread_id"]
+pending_approval = get_pending_approval(thread_id)
 dialog_action = None
 
 with st.sidebar:
-    st.title("NexusAI")
-    st.caption(
-        "Your intelligent AI assistant"
+    st.subheader("NexusAI", anchor=False)
+
+    st.button(
+        "New chat",
+        icon=":material/add:",
+        key="new_chat",
+        width="stretch",
+        on_click=reset_chat
     )
-    # Create new conversation
-    if st.button(
-        "➕ New Chat",
-        use_container_width=True
-    ):
-        reset_chat()
-        st.rerun()
+
+    with st.expander("Documents", icon=":material/folder_open:"):
+        document, document_error, selected_documents = render_document_upload(
+            thread_id, locked=pending_approval is not None
+        )
+
+    if "saved_count" in st.session_state:
+        count = st.session_state.pop("saved_count")
+        st.toast("PDF saved" if count == 1 else f"{count} PDFs saved")
+
     st.divider()
-    # Persistent document management
-    document, document_error, selected_documents = render_document_upload(
-        st.session_state["thread_id"]
-    )
-    st.divider()
-    # Search conversations
     search_query = st.text_input(
         "Search conversations",
-        placeholder="🔍 Search chats...",
+        placeholder="Search chats",
+        icon=":material/search:",
         key="search_query",
         label_visibility="collapsed"
     )
-    st.subheader("Chat History")
-    conversations = search_conversations(
-        search_query
-    )
-    # Empty search results
-    if not conversations:
-        if search_query.strip():
-            st.caption(
-                "No matching conversations."
-            )
-        else:
-            st.caption(
-                "No conversations yet."
-            )
-    elif search_query.strip():
-        st.caption(
-            f"{len(conversations)} matching conversations"
-        )
-    # Display conversation history
-    for chat_id, title in conversations:
-        col1, col2 = st.columns([5, 1])
-        with col1:
-            if st.button(
-                title,
-                key=f"chat_{chat_id}",
-                use_container_width=True,
-                type=(
-                    "primary"
-                    if chat_id == st.session_state["thread_id"]
-                    else "secondary"
-                )
+
+    conversations = search_conversations(search_query)
+    if search_query.strip():
+        st.caption(f"Search results ({len(conversations)})")
+    else:
+        st.caption("Chat history")
+
+    with st.container(key="history", gap=None):
+        if not conversations:
+            st.caption("No matches found." if search_query.strip() else "No conversations yet.")
+
+        for chat_id, title in conversations:
+            col1, col2 = st.columns([6, 1], gap=None, wrap=False)
+            prefix = "active_" if chat_id == thread_id else "chat_"
+
+            # Keep titles as plain text, even if a title contains Markdown.
+            label = re.sub(r"([\\`*_{}\[\]()<>#+!|~$])", r"\\\1", title.replace("\n", " "))
+            if col1.button(
+                label or "Untitled",
+                key=prefix + chat_id,
+                width="stretch",
+                wrap=False
             ):
                 st.session_state["thread_id"] = chat_id
                 st.rerun()
-        # Conversation action menu
-        with col2:
-            with st.popover("⋯"):
-                if st.button(
-                    "✏️ Rename",
-                    key=f"rename_{chat_id}",
-                    use_container_width=True
-                ):
-                    dialog_action = (
-                        "rename",
-                        chat_id,
-                        title
-                    )
-                if st.button(
-                    "🗑️ Delete",
-                    key=f"delete_{chat_id}",
-                    use_container_width=True
-                ):
-                    dialog_action = (
-                        "delete",
-                        chat_id,
-                        title
-                    )
+
+            with col2.popover("⋯", key=f"menu_{chat_id}", width="stretch"):
+                if st.button("Rename", key=f"rename_{chat_id}",
+                             icon=":material/edit:", width="stretch"):
+                    dialog_action = ("rename", chat_id, title)
+                if st.button("Delete", key=f"delete_{chat_id}",
+                             icon=":material/delete_outline:", width="stretch"):
+                    dialog_action = ("delete", chat_id, title)
+
     st.divider()
-    # Technology stack
-    with st.expander("Powered By"):
-        st.write("LangChain")
-        st.write("LangGraph")
-        st.write("Groq")
-        st.write("Streamlit")
-        st.write("SQLite")
-        st.write("DDGS")
-        st.write("FAISS")
-        st.write("Hugging Face")
-    # Agent capabilities
-    with st.expander("Agent Capabilities"):
-        st.write("🧮 Calculator")
-        st.write("🌐 Web Search")
-        st.write("🕒 Date and Time")
-        st.write("📏 Unit Converter")
-        st.write("📄 Multi-PDF questions and comparisons")
-        st.write("🔍 Semantic Search")
-        st.write("💾 Persistent Documents")
-        st.write("🔎 Hybrid Search")
-        st.write("📝 BM25 Keyword Search")
-        st.write("🔀 Reciprocal Rank Fusion")
-    # Implemented features
-    with st.expander("System Features"):
-        st.success("Conversational Memory")
-        st.success("Real-time Streaming")
-        st.success("SQLite Persistence")
-        st.success("AI-generated Titles")
-        st.success("Tool Calling")
-        st.success("Human-in-the-loop")
-        st.success("Multi-document RAG")
-        st.success("Persistent Vector Storage")
-        st.success("Hybrid Retrieval")
+    with st.expander("About NexusAI"):
+        st.write("Ask questions, search the web, calculate, or compare PDFs.")
+        st.caption("Open PDF sources below a reply to inspect the cited passages.")
+        st.caption("Hybrid search combines BM25 keyword matches and FAISS semantic "
+                   "results using Reciprocal Rank Fusion.")
+        st.caption("Chat history and PDF data are saved locally. Groq receives your "
+                   "questions and relevant passages. Web searches require approval.")
+        st.caption("Streamlit · LangChain · LangGraph · Groq · SQLite · DDGS · Hugging Face")
 
 
 # ==================================================
@@ -719,29 +716,26 @@ if dialog_action is not None:
 # 14. MAIN CHAT INTERFACE
 # ==================================================
 
-st.title("🤖 NexusAI")
+messages = load_conversation(thread_id)
+new_chat = not messages and pending_approval is None
 
-st.caption(
-    "An intelligent agentic AI assistant"
-)
+if document_error:
+    st.error("Open Documents in the sidebar to check the saved PDFs.")
 
-thread_id = st.session_state["thread_id"]
+if not new_chat:
+    title = dict(get_all_conversations()).get(thread_id, "NexusAI")
+    st.subheader(title, anchor=False, divider="gray")
 
-
-# Show which PDFs will be searched for the next question
 if document is not None:
-    if selected_documents:
-        st.info("📄 Selected PDFs: " + ", ".join(selected_documents))
-    else:
-        st.info(f"📚 Searching all {len(sources(document))} saved PDF(s).")
+    names = selected_documents or list(sources(document))
+    st.caption("PDF search ready · " + ", ".join(names))
 
 
 # ==================================================
 # 15. LOAD CONVERSATION HISTORY
 # ==================================================
 
-messages = load_conversation(thread_id)
-
+passages_by_page = None
 for message in messages:
     # Display human messages
     if isinstance(message, HumanMessage):
@@ -752,23 +746,19 @@ for message in messages:
         if message.content and not message.tool_calls:
             with st.chat_message("assistant"):
                 st.markdown(message.content)
+                report = message.response_metadata.get(METADATA_KEY)
+                if report and report["matched"] and passages_by_page is None:
+                    passages_by_page = preview_index(document)
+                show_pdf_sources(report, passages_by_page)
 
 
 # ==================================================
 # 16. HUMAN-IN-THE-LOOP APPROVAL
 # ==================================================
 
-pending_approval = get_pending_approval(
-    thread_id
-)
-
 if pending_approval is not None:
     with st.container(border=True):
-        st.markdown("### 🌐 Permission Required")
-        st.write(
-            "NexusAI needs your permission "
-            "to execute the following tools."
-        )
+        st.markdown("**Allow this tool request?**")
         # Display requested tools
         for call in pending_approval.get(
             "tool_calls", []
@@ -777,9 +767,7 @@ if pending_approval is not None:
             arguments = call.get("args", {})
             if tool_name == "web_search":
                 st.markdown("**Web Search**")
-                st.write(
-                    arguments.get("query", "")
-                )
+                st.text(arguments.get("query", ""))
             else:
                 readable_name = (
                     tool_name.replace("_", " ").title()
@@ -788,9 +776,7 @@ if pending_approval is not None:
                     f"**{readable_name}**"
                 )
                 for key, value in arguments.items():
-                    st.write(
-                        f"{key}: {value}"
-                    )
+                    st.text(f"{key}: {value}")
         st.caption(
             "Web search queries will be sent "
             "to an external search service."
@@ -802,14 +788,14 @@ if pending_approval is not None:
                 "Allow",
                 key=f"approve_{thread_id}",
                 type="primary",
-                use_container_width=True
+                width="stretch"
             )
         # Reject tool execution
         with col2:
             reject = st.button(
                 "Deny",
                 key=f"reject_{thread_id}",
-                use_container_width=True
+                width="stretch"
             )
     # Resume interrupted LangGraph workflow
     if approve or reject:
@@ -838,13 +824,29 @@ if pending_approval is not None:
 # 17. USER INPUT
 # ==================================================
 
-user_input = st.chat_input(
-    "Ask NexusAI anything...",
-    disabled=(
-        pending_approval is not None
-        or document_error
+def chat_box():
+    return st.chat_input(
+        "Ask NexusAI anything...",
+        key=f"question_{thread_id}",
+        disabled=pending_approval is not None or document_error
     )
-)
+
+
+# Start in the centre, then keep the input at the bottom of the chat.
+if new_chat:
+    welcome = st.empty()
+    with welcome.container(key="start"):
+        st.title("NexusAI", anchor=False)
+        if document is not None:
+            st.caption("Ask a question about your PDF." if len(names) == 1
+                       else "Ask about these PDFs or compare them.")
+        else:
+            st.caption("Ask a question or add a PDF from the sidebar.")
+        user_input = chat_box()
+    if user_input and user_input.strip():
+        welcome.empty()
+else:
+    user_input = chat_box()
 
 
 # ==================================================
@@ -892,6 +894,12 @@ if user_input and user_input.strip():
                 document,
                 selected_documents
             )
+            # A successful upload alone does not mean any text reached the model.
+            if document is not None and not prepare_evidence(document_context):
+                raise ValueError(
+                    "No readable PDF passages with page numbers were retrieved. "
+                    "Check the saved PDF preview in Documents. The question was not sent."
+                )
             # Send user message and retrieved context
             # to the LangGraph workflow
             stream_agent_response(
@@ -910,6 +918,8 @@ if user_input and user_input.strip():
                 "Unable to complete the request.",
                 error
             )
+            if new_chat:
+                st.button("Back to chat", key="return_to_chat")
         else:
             # Generate AI conversation title
             if is_new_chat:
