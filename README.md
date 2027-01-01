@@ -4,6 +4,22 @@ NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sour
 
 **Upload your notes once, then return to the same chat after a restart.** Each conversation has its own saved documents. You can add a PDF later without rebuilding embeddings for the others.
 
+## Agentic RAG
+
+In **Auto** mode the agent decides whether to look something up. With a PDF open, try “Hi”, “Calculate 12 × 5” and “According to my notes, what is B2B?” The caption under each new reply shows what ran, such as **Direct reply**, **Calculator** or **PDF search**. A second PDF search means the agent tried different wording.
+
+Open **Documents** in the sidebar after processing a PDF to choose a mode.
+
+| PDF search | Behaviour |
+| --- | --- |
+| **Auto** (default) | The model can call `search_pdfs` when it needs information from your files. It can turn a follow-up into a standalone query. |
+| **Always** | LangGraph searches first with your exact question. Try this if Auto skipped your notes. |
+| **Off** | Disables new PDF searches. Earlier questions and answers remain part of the chat. |
+
+When you select documents, the model can propose a query but cannot choose a different chat or expand the set of files. The agent is asked to judge whether the passages support the answer and may try one different query. Each question allows at most two PDF searches. If the passages are insufficient, the agent should explain the gap. Web search still waits for approval.
+
+A direct answer normally takes one Groq call. An Auto answer with one PDF search typically takes two calls, one to choose the tool and one to answer. Always skips that first decision. A retry, other tools and optional title generation can add calls. Embeddings run locally.
+
 ## Compare two PDFs
 
 1. Click **New chat**. Open **Documents** in the sidebar and upload two or more PDFs with selectable text.
@@ -13,7 +29,7 @@ NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sour
 
 > Compare how OS.pdf and DBMS.pdf explain deadlock. Give one example from each PDF, cite the filename and page, and say if either document lacks an example.
 
-| Document selection | Passages retrieved for each question |
+| Document selection | Passages per PDF search |
 | --- | --- |
 | Leave it empty | Up to four passages across all saved PDFs in this chat |
 | Select one PDF | Up to two passages from that PDF |
@@ -102,25 +118,28 @@ For example, ask *“What does PCCAIML602 cover about learning from errors?”* 
 
 ```mermaid
 flowchart TD
-    A[Question and current chat] --> B{PDFs available?}
-    B -->|No| C[LangGraph and Groq]
-    B -->|Yes| D[Search all PDFs together or each selected PDF separately]
-    D --> E[BM25 keyword ranking]
-    D --> F[FAISS semantic ranking]
-    E --> G[Reciprocal Rank Fusion]
-    F --> G
-    G --> H[Passages with filename and page]
-    H --> C
-    C --> I[Stream answer in Streamlit]
-    I --> J[Check PDF citations against retrieved passages]
-    J --> K[Show source previews or flag unmatched references]
+    A["Question"] --> B{"PDF mode"}
+    B -->|"Always"| C["Search saved PDFs"]
+    B -->|"Auto or Off"| D{"Agent decides"}
+    D -->|"PDF tool available"| C
+    C --> E["Combine BM25 and FAISS results"]
+    E --> F{"Do the passages help?"}
+    F -->|"Try different words once"| C
+    F -->|"Yes or no retries left"| G["Answer or explain missing evidence"]
+    D -->|"Direct reply"| G
+    D -->|"Other local tool"| H["Run tool"]
+    D -->|"Web search"| I{"User approves?"}
+    I -->|"Yes"| H
+    I -->|"No"| G
+    H --> D
+    G --> J["Check citations and show sources"]
 ```
 
 ### From upload to answer
 
 1. **Process the PDFs.** pypdf extracts text by page. LangChain creates chunks of up to 1,000 characters with a target overlap of 150 characters. Each chunk keeps its filename and page number.
 2. **Save and reuse embeddings.** `sentence-transformers/all-MiniLM-L6-v2` produces normalized 384-dimensional vectors. The app restores the FAISS index from the chat’s saved archive. Existing PDFs need no re-upload for hybrid search.
-3. **Rank passages.** The app embeds each question once. FAISS uses inner product on normalized vectors for semantic similarity. BM25 scores matching terms in the saved text. Each search contributes up to 20 candidates per ranking.
+3. **Rank passages.** Each PDF search embeds its query once. FAISS uses inner product on normalized vectors for semantic similarity. BM25 scores matching terms in the saved text. Each search contributes up to 20 candidates per ranking.
 4. **Combine rankings.** Reciprocal Rank Fusion (RRF) adds `1 / (60 + rank)` for each list where a passage appears. Ranks start at 1. A passage that ranks well in both lists can move ahead of a semantic match alone. If no keywords match, the FAISS order is preserved.
 5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. The search result includes the text, filename, page, chunk ID and `rrf_score`. The chat model receives the passage, source, page and citation label. The score is used for ranking.
 6. **Check the references.** Match each bracketed PDF reference to the retrieved file and page. Save the result and text fingerprints with the answer in the SQLite checkpoint. When reopening a chat, show a preview only if the saved text still matches.
@@ -135,7 +154,7 @@ flowchart TD
 
 Keep your original PDFs. NexusAI processes temporary copies and stores extracted text and embeddings locally in unencrypted archives. Removing a PDF can leave excerpts in earlier messages and checkpoints. Conversation deletion uses separate file and database operations, so a failure can leave some data behind.
 
-Groq receives prompts and retrieved excerpts for answer generation. Approved web searches send the displayed query to an external search service. Review the query for private information before allowing a search.
+Groq receives prompts, chat history, available filenames when PDF search is enabled and retrieved excerpts when a search runs. Approved web searches send the displayed query to an external search service. Review the query for private information before allowing a search.
 
 Keep the following entries in `.gitignore` so local secrets, conversations and document data stay out of new commits.
 
@@ -155,6 +174,7 @@ vector_db/
 ```text
 NexusAI/
 ├── app.py                 # Streamlit UI, chat history and PDF controls
+├── agentic_rag.py         # PDF tool, file selection, retry limits and activity labels
 ├── langgraph_chatbot.py   # Agent workflow, tools and approval handling
 ├── chatbot.py             # Basic chatbot
 ├── database.py            # Conversation metadata and SQLite operations
@@ -163,6 +183,7 @@ NexusAI/
 ├── vector_store.py        # Multi-PDF indexing, selection and retrieval
 ├── hybrid_search.py       # BM25, FAISS and Reciprocal Rank Fusion
 ├── citation_checker.py    # Check PDF citations and rebuild matching previews
+├── test_agentic_rag.py    # Offline graph and tool tests
 ├── test_citation_checker.py  # Offline citation and preview tests
 ├── requirements.txt       # Python dependencies
 ├── .env.example           # Configuration template
@@ -173,15 +194,15 @@ NexusAI/
 
 The app creates `vector_db/` automatically when you save your first PDF.
 
-## Test citation checking
+## Test the agent and citations
 
-Run the following command from the project folder. The tests use local sample passages and need no Groq key or PDF upload.
+With the project dependencies installed, run both suites from the project folder. The graph tests use an in-memory SQLite database, temporary FAISS archives, fixed vectors and scripted model replies. They need no Groq key, model download or upload. They check the graph and retrieval code. Try real questions separately to evaluate your chosen Groq model.
 
 ```powershell
-python -m unittest -v test_citation_checker
+python -m unittest -v test_citation_checker test_agentic_rag
 ```
 
-The tests cover mismatched filenames and pages, repeated references, missing evidence, changed documents, malformed citations and overlapping chunks.
+The tests cover tool routing, file selection, approval, retries, mismatched filenames and pages, repeated references, missing evidence, changed documents, malformed citations and overlapping chunks.
 
 ## Test hybrid ranking
 
@@ -228,6 +249,7 @@ Use two sample PDFs with distinct facts you can verify. Try one question about a
 
 | Problem | What to check |
 | --- | --- |
+| Auto answered without checking my PDF | Choose **Always** in **Documents** and ask again. Check the caption and open the source preview. |
 | A PDF has no readable text | Try selecting text in the PDF. Image-only scans need OCR first. Encrypted PDFs are unsupported. |
 | A comparison mentions only one source | Select both filenames explicitly. Check that both previews contain readable text and that the PDFs discuss the question. |
 | PDFs are missing after restart | Reopen the original conversation and check that its archive still exists in `vector_db/`. |
@@ -247,12 +269,13 @@ NexusAI is designed for local, single-user use. Chat search scans stored message
 - [x] Selected-document comparisons with model-generated filename and page references
 - [x] Hybrid search with BM25, FAISS and Reciprocal Rank Fusion
 - [x] Per-answer PDF citation checks, source previews and unmatched reference warnings
-- [x] Offline tests for citation matching and preview handling
+- [x] Agentic PDF search with Auto, Always and Off modes and one optional retry
+- [x] Offline tests for routing, approval, document isolation, citations and previews
 
 ### Planned
 
 - [ ] Cross-encoder reranking and retrieval evaluation
-- [ ] Agentic retrieval and corrective RAG
-- [ ] Automated retrieval and persistence tests
+- [ ] Independent evidence grading and corrective RAG
+- [ ] End-to-end retrieval benchmarks and restart tests
 - [ ] FastAPI backend and user authentication
 - [ ] Docker packaging and deployment

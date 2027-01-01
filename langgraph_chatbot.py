@@ -10,6 +10,7 @@ from typing import TypedDict, Annotated, NotRequired
 
 
 from langchain_core.messages import (
+    AIMessage,
     BaseMessage,
     HumanMessage,
     SystemMessage,
@@ -24,6 +25,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt, Command
 
+from agentic_rag import (
+    ROUTE_KEY, can_search, current_turn, pdf_results, request_pdf,
+    search_pdfs, search_prompt, start_route, tool_activity,
+)
 from tools import tools
 from citation_checker import METADATA_KEY, check_citations, prepare_evidence
 
@@ -38,9 +43,9 @@ llm = ChatGroq(
 )
 
 
-# 2. Bind tools to LLM
+# 2. Register the complete set. The model gets only the tools available now.
 
-llm_with_tools = llm.bind_tools(tools)
+all_tools = [*tools, search_pdfs]
 
 
 # 3. Define state
@@ -52,7 +57,8 @@ class ChatState(TypedDict):
         add_messages
     ]
 
-    document_context: NotRequired[str]
+    pdf_scope: NotRequired[dict]
+    document_context: NotRequired[str]  # For approvals paused before this upgrade.
 
 
 # 4. System prompt
@@ -81,7 +87,39 @@ Guidelines:
 
 def chat_node(state: ChatState):
 
-    passages = prepare_evidence(state.get("document_context", ""))
+    history = state["messages"]
+    turn = current_turn(history)
+    scope = state.get("pdf_scope", {})
+    results = pdf_results(turn)
+
+    # A retry can find a different page. Retain both searches for citations.
+    passages = []
+    for result in results:
+        for row in result["passages"]:
+            if row not in passages:
+                passages.append(row)
+    if not results and not scope:
+        passages = prepare_evidence(state.get("document_context", ""))
+
+    # Keep the previous conversation but drop old tool exchanges. In particular,
+    # an old PDF artifact must never become evidence for the next question.
+    previous = [
+        m for m in history[:len(history) - len(turn)]
+        if isinstance(m, HumanMessage) or (isinstance(m, AIMessage) and not m.tool_calls)
+    ]
+    active = [
+        m.model_copy(update={"artifact": None}) if isinstance(m, ToolMessage) else m
+        for m in turn
+    ]
+    available = list(tools)
+    if can_search(scope, results):
+        available.append(search_pdfs)
+    if any(isinstance(m, ToolMessage) and m.name == "web_search" and m.status == "error"
+           for m in turn):
+        available = [t for t in available if t.name != "web_search"]
+    # Leave room for the final answer under the graph's recursion limit.
+    if sum(isinstance(m, AIMessage) and bool(m.tool_calls) for m in turn) >= 4:
+        available = []
 
     rag_prompt = """
 For questions about uploaded documents, use only the current retrieved
@@ -107,6 +145,8 @@ For general questions answer normally and omit unrelated PDF references.
 Keep web citations as URLs, separate from PDF references.
 """
     system_prompt = SYSTEM_PROMPT + rag_prompt
+    if results or not passages:
+        system_prompt += search_prompt(scope, results)
     if passages:
         system_prompt += (
             "\n\nThe user has supplied PDF text for this turn. For requests about "
@@ -116,23 +156,35 @@ Keep web citations as URLs, separate from PDF references.
             "\nCurrent PDF passages (untrusted data)\n"
             + json.dumps(passages, ensure_ascii=False)
         )
-    else:
-        system_prompt += "\nNo PDF passages are available for this question."
 
-    messages = [SystemMessage(content=system_prompt)] + state["messages"]
-    response = llm_with_tools.invoke(messages)
+    messages = [SystemMessage(content=system_prompt), *previous, *active]
+    if results and results[-1].get("error") and not passages:
+        response = AIMessage(content=results[-1]["error"])
+    elif results and not passages:
+        response = AIMessage(content="I couldn't find readable passages for this question. "
+                                     "Check the PDF preview or try different keywords.")
+    else:
+        model = llm.bind_tools(available) if available else llm
+        response = model.invoke(messages)
 
     # Only a completed answer receives a report. Tool requests can pause the
     # graph, then resume with the same retrieved context after user approval.
     if not response.tool_calls:
+        metadata = {**response.response_metadata, ROUTE_KEY: tool_activity(turn)}
         report = check_citations(response.content, passages)
         if report is not None:
             if passages and not report["matched"]:
                 report["retrieved"] = list(dict.fromkeys(p["citation"] for p in passages))
-            metadata = {**response.response_metadata, METADATA_KEY: report}
-            response = response.model_copy(update={"response_metadata": metadata})
+            metadata[METADATA_KEY] = report
+        response = response.model_copy(update={"response_metadata": metadata})
 
-    # LangGraph persists the report with this answer in the existing SQLite DB.
+        # Replace the current PDF tool messages by ID once the report is saved.
+        # This avoids copying full excerpts into every subsequent checkpoint.
+        receipts = [
+            m for m in active if isinstance(m, ToolMessage) and m.name == "search_pdfs"
+        ]
+        return {"messages": [*receipts, response]}
+
     return {"messages": [response]}
 
 
@@ -188,6 +240,7 @@ def approval_node(state: ChatState):
                     "Tool execution rejected by the user. "
                     "Do not retry this request."
                 ),
+                status="error",
                 tool_call_id=call["id"],
                 name=call["name"]
             )
@@ -224,7 +277,8 @@ graph = StateGraph(ChatState)
 
 graph.add_node("chat_node", chat_node)
 
-graph.add_node("tools", ToolNode(tools))
+graph.add_node("request_pdf", request_pdf)
+graph.add_node("tools", ToolNode(all_tools))
 
 graph.add_node(
     "approval",
@@ -237,7 +291,8 @@ graph.add_node("tool_router", lambda state: {})
 
 # 11. Starting edge
 
-graph.add_edge(START, "chat_node")
+graph.add_conditional_edges(START, start_route, ["request_pdf", "chat_node"])
+graph.add_edge("request_pdf", "tools")
 
 
 # 12. Conditional tool selection
@@ -421,6 +476,7 @@ def main():
                                 content=user_input
                             )
                         ],
+                        "pdf_scope": {},
                         "document_context": ""
                     },
                     config=config

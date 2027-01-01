@@ -9,7 +9,6 @@ from functools import lru_cache
 
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 # Persistent vector storage directory
 
@@ -25,6 +24,9 @@ EMBEDDING_MODEL = (
 
 @lru_cache(maxsize=1)
 def get_embedding_model():
+
+    # Plain chat and restoring saved indexes do not need the embedding library.
+    from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(
         EMBEDDING_MODEL,

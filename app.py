@@ -17,8 +17,8 @@ from vector_store import (
     remove_single_document
 )
 
-from hybrid_search import hybrid_context
-from citation_checker import METADATA_KEY, prepare_evidence, preview_index, source_previews
+from agentic_rag import ROUTE_KEY, pdf_scope
+from citation_checker import METADATA_KEY, preview_index, source_previews
 
 from langgraph_chatbot import (
     chatbot,
@@ -249,6 +249,7 @@ def render_document_upload(thread_id, locked=False):
     revision = st.session_state["upload_revision"]
     document_error = False
     selected_documents = []
+    mode = "Off"
 
     try:
         document = load_document(thread_id)
@@ -315,6 +316,12 @@ def render_document_upload(thread_id, locked=False):
         unit = "chunk" if chunk_count == 1 else "chunks"
         st.caption(f"{count} {label} · {chunk_count} {unit}")
 
+        mode = st.radio(
+            "PDF search", ["Auto", "Always", "Off"], horizontal=True,
+            key=f"pdf_mode_{thread_id}", disabled=locked,
+            help="Auto lets the agent choose. Always searches before every answer. "
+                 "Off skips new searches and keeps previous chat messages."
+        )
         if count > 1:
             selected_documents = st.multiselect(
                 "Search or compare",
@@ -366,7 +373,7 @@ def render_document_upload(thread_id, locked=False):
                     st.session_state["upload_revision"] += 1
                     st.rerun()
 
-    return document, document_error, selected_documents
+    return document, document_error, pdf_scope(document, selected_documents, mode), mode
 
 
 # ==================================================
@@ -417,10 +424,16 @@ def stream_agent_response(graph_input, thread_id):
                                 isinstance(message, AIMessage)
                                 and message.tool_calls
                             ):
-                                status.caption(
-                                    "Using tools..."
-                                )
+                                names = {c["name"] for c in message.tool_calls}
+                                if "web_search" in names:
+                                    status.caption("Waiting for approval...")
+                                elif "search_pdfs" in names:
+                                    status.caption("Searching PDFs...")
+                                else:
+                                    status.caption("Using tools...")
                     # Tool execution completed
+                    elif node_name == "request_pdf":
+                        status.caption("Searching PDFs...")
                     elif node_name == "tools":
                         status.caption(
                             "Generating response..."
@@ -639,7 +652,7 @@ with st.sidebar:
     )
 
     with st.expander("Documents", icon=":material/folder_open:"):
-        document, document_error, selected_documents = render_document_upload(
+        document, document_error, scope, pdf_mode = render_document_upload(
             thread_id, locked=pending_approval is not None
         )
 
@@ -733,8 +746,9 @@ if not new_chat:
     st.subheader(title, anchor=False, divider="gray")
 
 if document is not None:
-    names = selected_documents or list(sources(document))
-    st.caption("PDF search ready · " + ", ".join(names))
+    names = scope.get("files") or list(sources(document))
+    st.caption("PDF search off" if pdf_mode == "Off"
+               else f"PDF search ready · {pdf_mode} · " + ", ".join(names))
 
 
 # ==================================================
@@ -752,6 +766,9 @@ for message in messages:
         if message.content and not message.tool_calls:
             with st.chat_message("assistant"):
                 st.markdown(message.content)
+                activity = message.response_metadata.get(ROUTE_KEY)
+                if activity is not None:
+                    st.caption(" → ".join(activity) if activity else "Direct reply")
                 report = message.response_metadata.get(METADATA_KEY)
                 if report and report["matched"] and passages_by_page is None:
                     passages_by_page = preview_index(document)
@@ -843,9 +860,11 @@ if new_chat:
     welcome = st.empty()
     with welcome.container(key="start"):
         st.title("NexusAI", anchor=False)
-        if document is not None:
+        if scope:
             st.caption("Ask a question about your PDF." if len(names) == 1
                        else "Ask about these PDFs or compare them.")
+        elif document is not None:
+            st.caption("PDF search is off. Turn it on under Documents to ask about your files.")
         else:
             st.caption("Ask a question or add a PDF from the sidebar.")
         user_input = chat_box()
@@ -894,28 +913,12 @@ if user_input and user_input.strip():
     # Execute agent workflow
     with st.chat_message("assistant"):
         try:
-            # Hybrid retrieval using BM25 and FAISS
-            document_context = hybrid_context(
-                user_input,
-                document,
-                selected_documents
-            )
-            # A successful upload alone does not mean any text reached the model.
-            if document is not None and not prepare_evidence(document_context):
-                raise ValueError(
-                    "No readable PDF passages with page numbers were retrieved. "
-                    "Check the saved PDF preview in Documents. The question was not sent."
-                )
-            # Send user message and retrieved context
-            # to the LangGraph workflow
+            # LangGraph decides whether a search is necessary. Never checkpoint FAISS.
             stream_agent_response(
                 {
-                    "messages": [
-                        HumanMessage(
-                            content=user_input
-                        )
-                    ],
-                    "document_context": document_context
+                    "messages": [HumanMessage(content=user_input)],
+                    "pdf_scope": scope,
+                    "document_context": ""
                 },
                 thread_id
             )
