@@ -111,13 +111,31 @@ def preview_index(document):
         page = page_number(chunk.metadata.get("page"))
         if source and page:
             text = chunk.page_content
-            index[(source, page, passage_id(text))] = text
+            offset = chunk.metadata.get("start_index")
+            index[(source, page, passage_id(text))] = (offset, text)
     return index
 
 
 def source_previews(reference, index):
     """Missing or replaced passages return None instead of showing unrelated text."""
-    return [
+    records = [
         index.get((reference["source"], reference["page"], fingerprint))
         for fingerprint in reference["passages"]
     ]
+    # Preserve unavailable passage markers and older archives without offsets.
+    if any(row is None or type(row[0]) is not int or row[0] < 0 for row in records):
+        return [row[1] if row is not None else None for row in records]
+
+    # On this one cited page, show chunks in reading order. Join only when
+    # positions and exact text agree. Keep intentional repetitions and gaps.
+    merged = []
+    for offset, text in sorted(records, key=lambda row: row[0]):
+        if merged:
+            start, previous = merged[-1]
+            position = offset - start
+            overlap = min(len(previous) - position, len(text))
+            if overlap > 0 and previous[position:position + overlap] == text[:overlap]:
+                merged[-1] = (start, previous + text[overlap:])
+                continue
+        merged.append((offset, text))
+    return [text for _, text in merged]

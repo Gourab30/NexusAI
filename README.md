@@ -1,14 +1,14 @@
 # NexusAI
 
-NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and **hybrid search (BM25 + FAISS)** to find relevant passages.
+NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and **hybrid search (BM25 + FAISS)** to find relevant passages. Each PDF citation is checked against the filename and page of the passages retrieved for that reply.
 
 **Upload your notes once, then return to the same chat after a restart.** Each conversation has its own saved documents. You can add a PDF later without rebuilding embeddings for the others.
 
 ## Compare two PDFs
 
-1. Start a **New Chat**. Under **Upload PDFs**, choose two or more PDFs with selectable text.
-2. Click **Process Documents**. Expand each filename under **Saved Documents** to preview the extracted text and check the page number.
-3. Under **Document Selection**, choose the files you want to compare.
+1. Click **New chat**. Open **Documents** in the sidebar and upload two or more PDFs with selectable text.
+2. Click **Process documents**. Look for **PDF search ready** above the chat. To check the text before asking a question, select **Preview a PDF** and click **Preview**.
+3. Under **Search or compare**, choose the files to include.
 4. Ask a question about something both files cover. For example, try this with operating systems and database notes.
 
 > Compare how OS.pdf and DBMS.pdf explain deadlock. Give one example from each PDF, cite the filename and page, and say if either document lacks an example.
@@ -21,11 +21,24 @@ NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sour
 
 **Select both files explicitly when comparing them.** With an empty selection, all four matches could come from one PDF. Selection limits the new passages retrieved for the question. The model can still see earlier chat messages.
 
-NexusAI asks the model to cite filenames and PDF page numbers. Check important claims against the original documents. Page numbers count from the first page of the PDF, which may differ from the printed numbering.
+## Check an answer against the PDF
+
+For example, if the answer cites `[OS.pdf, Page 5]`, expand **PDF sources** below the reply. Page 5 must have been retrieved from OS.pdf for that question. A match on page 5 of a different file, or a match from an earlier turn, does not count.
+
+| What you see | What it means |
+| --- | --- |
+| **PDF sources** | A citation matched a retrieved filename and page. Open it to read the passages and check the claim. |
+| **Unmatched reference warning** | A reference could not be matched. Check the filename, page and citation format before relying on it. |
+| **Pages searched** | The model received excerpts but the reply had no matching citation. This can happen when the excerpts do not answer the question. |
+| **Original passage unavailable** | The saved text was removed or changed. The old reply keeps its reference, but the app cannot show the original passage. |
+
+A page match confirms retrieval. It does not establish that each statement is true. Page numbers start at the first page of the PDF, which may differ from printed numbering. When there is no answer in the excerpts, other parts of the PDF may still contain the information.
+
+Citation checks run locally without another model call. Repeated references to the same page share a single preview. Overlapping passages are joined only when the page positions and text agree.
 
 ## Quick start
 
-You need Python 3.10 or newer, Git and a Groq API key. These commands use PowerShell in VS Code.
+You need Python 3.11 or newer, Git and a Groq API key. These commands use PowerShell in VS Code.
 
 ### 1. Set up the project
 
@@ -74,10 +87,10 @@ Open the local URL shown in the terminal, usually [localhost:8501](http://localh
 
 | Action | Effect |
 | --- | --- |
-| **Process Documents** | Adds new PDFs to the current conversation. Existing documents remain available. |
+| **Process documents** | Adds new PDFs to the current conversation. Existing documents remain available. |
 | **Remove PDF** | Removes that file’s chunks and vectors. The other PDFs stay available. |
-| **Remove All Documents** → **Confirm Removal** | Deletes the current chat’s document archive and keeps its messages. |
-| **Delete Conversation** | Removes the archive, LangGraph checkpoints and conversation metadata. |
+| **Remove all documents** → **Confirm removal** | Deletes the current chat’s document archive and keeps its messages. |
+| **Delete** in the chat menu | Removes the archive, LangGraph checkpoints and conversation metadata. |
 
 Duplicate detection compares filenames without matching capitalization. A newer file with the same name is skipped. Remove the previous version before processing its replacement. Identical content under a different filename can be added twice.
 
@@ -99,6 +112,8 @@ flowchart TD
     G --> H[Passages with filename and page]
     H --> C
     C --> I[Stream answer in Streamlit]
+    I --> J[Check PDF citations against retrieved passages]
+    J --> K[Show source previews or flag unmatched references]
 ```
 
 ### From upload to answer
@@ -107,7 +122,8 @@ flowchart TD
 2. **Save and reuse embeddings.** `sentence-transformers/all-MiniLM-L6-v2` produces normalized 384-dimensional vectors. The app restores the FAISS index from the chat’s saved archive. Existing PDFs need no re-upload for hybrid search.
 3. **Rank passages.** The app embeds each question once. FAISS uses inner product on normalized vectors for semantic similarity. BM25 scores matching terms in the saved text. Each search contributes up to 20 candidates per ranking.
 4. **Combine rankings.** Reciprocal Rank Fusion (RRF) adds `1 / (60 + rank)` for each list where a passage appears. Ranks start at 1. A passage that ranks well in both lists can move ahead of a semantic match alone. If no keywords match, the FAISS order is preserved.
-5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. Each result includes the text, filename, page, chunk ID and `rrf_score`. The score is for ordering passages. It does not measure answer accuracy.
+5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. The search result includes the text, filename, page, chunk ID and `rrf_score`. The chat model receives the passage, source, page and citation label. The score is used for ranking.
+6. **Check the references.** Match each bracketed PDF reference to the retrieved file and page. Save the result and text fingerprints with the answer in the SQLite checkpoint. When reopening a chat, show a preview only if the saved text still matches.
 
 ## Storage and privacy
 
@@ -146,6 +162,8 @@ NexusAI/
 ├── document_processor.py  # PDF extraction and text splitting
 ├── vector_store.py        # Multi-PDF indexing, selection and retrieval
 ├── hybrid_search.py       # BM25, FAISS and Reciprocal Rank Fusion
+├── citation_checker.py    # Check PDF citations and rebuild matching previews
+├── test_citation_checker.py  # Offline citation and preview tests
 ├── requirements.txt       # Python dependencies
 ├── .env.example           # Configuration template
 ├── .gitignore
@@ -154,6 +172,16 @@ NexusAI/
 ```
 
 The app creates `vector_db/` automatically when you save your first PDF.
+
+## Test citation checking
+
+Run the following command from the project folder. The tests use local sample passages and need no Groq key or PDF upload.
+
+```powershell
+python -m unittest -v test_citation_checker
+```
+
+The tests cover mismatched filenames and pages, repeated references, missing evidence, changed documents, malformed citations and overlapping chunks.
 
 ## Test hybrid ranking
 
@@ -189,11 +217,12 @@ Expected output is `PASS - keyword match moved page 2 to first place`. This chec
 
 Use two sample PDFs with distinct facts you can verify. Try one question about an exact identifier and another that paraphrases the source. Check the cited pages for both.
 
-1. Process both PDFs in one chat. Check that **Saved Documents** lists both filenames.
+1. Process both PDFs in one chat. Check that **Search or compare** lists both filenames.
 2. Select one PDF and ask about a fact it contains. Then select both and ask for a comparison with page references.
 3. Add a third PDF. Confirm the first two remain available. Upload the third filename again and check that NexusAI skips it.
-4. Stop Streamlit with **Ctrl+C**, restart it and reopen the same chat from **Chat History**. Ask about a different section without uploading again.
-5. Remove one PDF. Confirm the other files remain available. Open **New Chat** and check that it starts with no documents.
+4. Stop Streamlit with **Ctrl+C**, restart it and reopen the same chat from **Chat history**. Ask about a different section without uploading again.
+5. Remove one PDF. Confirm the other files remain available. Open **New chat** and check that it starts with no documents.
+6. Reopen an answer with a PDF citation. Expand **PDF sources** and check that it shows the passage from the expected file. After removing that file, verify that the old preview becomes unavailable.
 
 ## Troubleshooting
 
@@ -217,14 +246,13 @@ NexusAI is designed for local, single-user use. Chat search scans stored message
 - [x] Filename duplicate checks and individual document removal
 - [x] Selected-document comparisons with model-generated filename and page references
 - [x] Hybrid search with BM25, FAISS and Reciprocal Rank Fusion
+- [x] Per-answer PDF citation checks, source previews and unmatched reference warnings
+- [x] Offline tests for citation matching and preview handling
 
 ### Planned
 
 - [ ] Cross-encoder reranking and retrieval evaluation
-- [ ] Automated citation checks against retrieved passages
 - [ ] Agentic retrieval and corrective RAG
 - [ ] Automated retrieval and persistence tests
 - [ ] FastAPI backend and user authentication
 - [ ] Docker packaging and deployment
-
-l

@@ -174,8 +174,14 @@ def show_pdf_sources(report, index):
     if not matches:
         receipts = report.get("retrieved", [])
         if receipts:
-            with st.expander("Retrieved pages (no matching citation)"):
-                st.caption("These passages went to the model. The answer did not cite them correctly.")
+            with st.expander("Pages searched"):
+                st.caption(
+                    "The model received excerpts from these pages. "
+                    "No matching PDF citation was found in this reply."
+                    if report["invalid"] else
+                    "The model received excerpts from these pages. "
+                    "This reply does not cite a PDF."
+                )
                 for page in receipts:
                     st.text(page)
         elif not report["invalid"]:

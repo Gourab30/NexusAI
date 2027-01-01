@@ -1,0 +1,327 @@
+diff --git a/README.md b/README.md
+index 31ebbb7d29e4e7145650f027c3b13308393d70b2..ea2d9c21ec0e1aa2c4fd4ba6a152a2d8a50f9dc0 100644
+--- a/README.md
++++ b/README.md
+@@ -1,14 +1,14 @@
+ # NexusAI
+ 
+-NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and **hybrid search (BM25 + FAISS)** to find relevant passages.
++NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sources and using tools such as a calculator or web search. It uses LangGraph to manage conversations, Groq to generate answers and **hybrid search (BM25 + FAISS)** to find relevant passages. Each PDF citation is checked against the filename and page of the passages retrieved for that reply.
+ 
+ **Upload your notes once, then return to the same chat after a restart.** Each conversation has its own saved documents. You can add a PDF later without rebuilding embeddings for the others.
+ 
+ ## Compare two PDFs
+ 
+-1. Start a **New Chat**. Under **Upload PDFs**, choose two or more PDFs with selectable text.
+-2. Click **Process Documents**. Expand each filename under **Saved Documents** to preview the extracted text and check the page number.
+-3. Under **Document Selection**, choose the files you want to compare.
++1. Click **New chat**. Open **Documents** in the sidebar and upload two or more PDFs with selectable text.
++2. Click **Process documents**. Look for **PDF search ready** above the chat. To check the text before asking a question, select **Preview a PDF** and click **Preview**.
++3. Under **Search or compare**, choose the files to include.
+ 4. Ask a question about something both files cover. For example, try this with operating systems and database notes.
+ 
+ > Compare how OS.pdf and DBMS.pdf explain deadlock. Give one example from each PDF, cite the filename and page, and say if either document lacks an example.
+@@ -21,11 +21,24 @@ NexusAI is a Streamlit assistant for chatting with multiple PDFs, comparing sour
+ 
+ **Select both files explicitly when comparing them.** With an empty selection, all four matches could come from one PDF. Selection limits the new passages retrieved for the question. The model can still see earlier chat messages.
+ 
+-NexusAI asks the model to cite filenames and PDF page numbers. Check important claims against the original documents. Page numbers count from the first page of the PDF, which may differ from the printed numbering.
++## Check an answer against the PDF
++
++For example, if the answer cites `[OS.pdf, Page 5]`, expand **PDF sources** below the reply. Page 5 must have been retrieved from OS.pdf for that question. A match on page 5 of a different file, or a match from an earlier turn, does not count.
++
++| What you see | What it means |
++| --- | --- |
++| **PDF sources** | A citation matched a retrieved filename and page. Open it to read the passages and check the claim. |
++| **Unmatched reference warning** | A reference could not be matched. Check the filename, page and citation format before relying on it. |
++| **Pages searched** | The model received excerpts but the reply had no matching citation. This can happen when the excerpts do not answer the question. |
++| **Original passage unavailable** | The saved text was removed or changed. The old reply keeps its reference, but the app cannot show the original passage. |
++
++A page match confirms retrieval. It does not establish that each statement is true. Page numbers start at the first page of the PDF, which may differ from printed numbering. When there is no answer in the excerpts, other parts of the PDF may still contain the information.
++
++Citation checks run locally without another model call. Repeated references to the same page share a single preview. Overlapping passages are joined only when the page positions and text agree.
+ 
+ ## Quick start
+ 
+-You need Python 3.10 or newer, Git and a Groq API key. These commands use PowerShell in VS Code.
++You need Python 3.11 or newer, Git and a Groq API key. These commands use PowerShell in VS Code.
+ 
+ ### 1. Set up the project
+ 
+@@ -74,10 +87,10 @@ Open the local URL shown in the terminal, usually [localhost:8501](http://localh
+ 
+ | Action | Effect |
+ | --- | --- |
+-| **Process Documents** | Adds new PDFs to the current conversation. Existing documents remain available. |
++| **Process documents** | Adds new PDFs to the current conversation. Existing documents remain available. |
+ | **Remove PDF** | Removes that file’s chunks and vectors. The other PDFs stay available. |
+-| **Remove All Documents** → **Confirm Removal** | Deletes the current chat’s document archive and keeps its messages. |
+-| **Delete Conversation** | Removes the archive, LangGraph checkpoints and conversation metadata. |
++| **Remove all documents** → **Confirm removal** | Deletes the current chat’s document archive and keeps its messages. |
++| **Delete** in the chat menu | Removes the archive, LangGraph checkpoints and conversation metadata. |
+ 
+ Duplicate detection compares filenames without matching capitalization. A newer file with the same name is skipped. Remove the previous version before processing its replacement. Identical content under a different filename can be added twice.
+ 
+@@ -99,6 +112,8 @@ flowchart TD
+     G --> H[Passages with filename and page]
+     H --> C
+     C --> I[Stream answer in Streamlit]
++    I --> J[Check PDF citations against retrieved passages]
++    J --> K[Show source previews or flag unmatched references]
+ ```
+ 
+ ### From upload to answer
+@@ -107,7 +122,8 @@ flowchart TD
+ 2. **Save and reuse embeddings.** `sentence-transformers/all-MiniLM-L6-v2` produces normalized 384-dimensional vectors. The app restores the FAISS index from the chat’s saved archive. Existing PDFs need no re-upload for hybrid search.
+ 3. **Rank passages.** The app embeds each question once. FAISS uses inner product on normalized vectors for semantic similarity. BM25 scores matching terms in the saved text. Each search contributes up to 20 candidates per ranking.
+ 4. **Combine rankings.** Reciprocal Rank Fusion (RRF) adds `1 / (60 + rank)` for each list where a passage appears. Ranks start at 1. A passage that ranks well in both lists can move ahead of a semantic match alone. If no keywords match, the FAISS order is preserved.
+-5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. Each result includes the text, filename, page, chunk ID and `rrf_score`. The score is for ordering passages. It does not measure answer accuracy.
++5. **Send the context.** With no selection, the app sends up to four passages overall. When you select PDFs, it sends up to two per selected file. The search result includes the text, filename, page, chunk ID and `rrf_score`. The chat model receives the passage, source, page and citation label. The score is used for ranking.
++6. **Check the references.** Match each bracketed PDF reference to the retrieved file and page. Save the result and text fingerprints with the answer in the SQLite checkpoint. When reopening a chat, show a preview only if the saved text still matches.
+ 
+ ## Storage and privacy
+ 
+@@ -146,6 +162,8 @@ NexusAI/
+ ├── document_processor.py  # PDF extraction and text splitting
+ ├── vector_store.py        # Multi-PDF indexing, selection and retrieval
+ ├── hybrid_search.py       # BM25, FAISS and Reciprocal Rank Fusion
++├── citation_checker.py    # Check PDF citations and rebuild matching previews
++├── test_citation_checker.py  # Offline citation and preview tests
+ ├── requirements.txt       # Python dependencies
+ ├── .env.example           # Configuration template
+ ├── .gitignore
+@@ -155,6 +173,16 @@ NexusAI/
+ 
+ The app creates `vector_db/` automatically when you save your first PDF.
+ 
++## Test citation checking
++
++Run the following command from the project folder. The tests use local sample passages and need no Groq key or PDF upload.
++
++```powershell
++python -m unittest -v test_citation_checker
++```
++
++The tests cover mismatched filenames and pages, repeated references, missing evidence, changed documents, malformed citations and overlapping chunks.
++
+ ## Test hybrid ranking
+ 
+ Run this block in PowerShell from the project folder with the virtual environment active. It uses two sample passages and a fixed vector, so the semantic ranking stays the same. The first query has no keyword match. The second matches a course code on page 2. This isolates the effect of BM25 and RRF without calling Groq or loading a PDF.
+@@ -189,11 +217,12 @@ Expected output is `PASS - keyword match moved page 2 to first place`. This chec
+ 
+ Use two sample PDFs with distinct facts you can verify. Try one question about an exact identifier and another that paraphrases the source. Check the cited pages for both.
+ 
+-1. Process both PDFs in one chat. Check that **Saved Documents** lists both filenames.
++1. Process both PDFs in one chat. Check that **Search or compare** lists both filenames.
+ 2. Select one PDF and ask about a fact it contains. Then select both and ask for a comparison with page references.
+ 3. Add a third PDF. Confirm the first two remain available. Upload the third filename again and check that NexusAI skips it.
+-4. Stop Streamlit with **Ctrl+C**, restart it and reopen the same chat from **Chat History**. Ask about a different section without uploading again.
+-5. Remove one PDF. Confirm the other files remain available. Open **New Chat** and check that it starts with no documents.
++4. Stop Streamlit with **Ctrl+C**, restart it and reopen the same chat from **Chat history**. Ask about a different section without uploading again.
++5. Remove one PDF. Confirm the other files remain available. Open **New chat** and check that it starts with no documents.
++6. Reopen an answer with a PDF citation. Expand **PDF sources** and check that it shows the passage from the expected file. After removing that file, verify that the old preview becomes unavailable.
+ 
+ ## Troubleshooting
+ 
+@@ -217,14 +246,13 @@ NexusAI is designed for local, single-user use. Chat search scans stored message
+ - [x] Filename duplicate checks and individual document removal
+ - [x] Selected-document comparisons with model-generated filename and page references
+ - [x] Hybrid search with BM25, FAISS and Reciprocal Rank Fusion
++- [x] Per-answer PDF citation checks, source previews and unmatched reference warnings
++- [x] Offline tests for citation matching and preview handling
+ 
+ ### Planned
+ 
+ - [ ] Cross-encoder reranking and retrieval evaluation
+-- [ ] Automated citation checks against retrieved passages
+ - [ ] Agentic retrieval and corrective RAG
+ - [ ] Automated retrieval and persistence tests
+ - [ ] FastAPI backend and user authentication
+ - [ ] Docker packaging and deployment
+-
+-l
+\ No newline at end of file
+diff --git a/app.py b/app.py
+index 7c2d733a1a8bc717430f1fe349b896949ede0c8d..7cfa90145baffae69c1e59d8366cdd2bf93b2cf4 100644
+--- a/app.py
++++ b/app.py
+@@ -174,8 +174,14 @@ def show_pdf_sources(report, index):
+     if not matches:
+         receipts = report.get("retrieved", [])
+         if receipts:
+-            with st.expander("Retrieved pages (no matching citation)"):
+-                st.caption("These passages went to the model. The answer did not cite them correctly.")
++            with st.expander("Pages searched"):
++                st.caption(
++                    "The model received excerpts from these pages. "
++                    "No matching PDF citation was found in this reply."
++                    if report["invalid"] else
++                    "The model received excerpts from these pages. "
++                    "This reply does not cite a PDF."
++                )
+                 for page in receipts:
+                     st.text(page)
+         elif not report["invalid"]:
+diff --git a/citation_checker.py b/citation_checker.py
+index c4e7843e2f682710c17d981f2e3abe0bb602ceb1..2bd119b36c470b893a9340a53951f6072802db7c 100644
+--- a/citation_checker.py
++++ b/citation_checker.py
+@@ -111,13 +111,31 @@ def preview_index(document):
+         page = page_number(chunk.metadata.get("page"))
+         if source and page:
+             text = chunk.page_content
+-            index[(source, page, passage_id(text))] = text
++            offset = chunk.metadata.get("start_index")
++            index[(source, page, passage_id(text))] = (offset, text)
+     return index
+ 
+ 
+ def source_previews(reference, index):
+     """Missing or replaced passages return None instead of showing unrelated text."""
+-    return [
++    records = [
+         index.get((reference["source"], reference["page"], fingerprint))
+         for fingerprint in reference["passages"]
+     ]
++    # Preserve unavailable passage markers and older archives without offsets.
++    if any(row is None or type(row[0]) is not int or row[0] < 0 for row in records):
++        return [row[1] if row is not None else None for row in records]
++
++    # On this one cited page, show chunks in reading order. Join only when
++    # positions and exact text agree. Keep intentional repetitions and gaps.
++    merged = []
++    for offset, text in sorted(records, key=lambda row: row[0]):
++        if merged:
++            start, previous = merged[-1]
++            position = offset - start
++            overlap = min(len(previous) - position, len(text))
++            if overlap > 0 and previous[position:position + overlap] == text[:overlap]:
++                merged[-1] = (start, previous + text[overlap:])
++                continue
++        merged.append((offset, text))
++    return [text for _, text in merged]
+diff --git a/langgraph_chatbot.py b/langgraph_chatbot.py
+index 6edf7de7f3dd780d28ba6913f7eedae464b868f7..d366c9e3a07f550fdf3156d744a8ea79a8f94e18 100644
+--- a/langgraph_chatbot.py
++++ b/langgraph_chatbot.py
+@@ -94,8 +94,14 @@ Use separate brackets for separate sources. Do not invent, shorten or
+ translate filenames. Do not use Markdown links for these PDF citations.
+ 
+ When comparing PDFs, cite each document separately. Explain disagreements.
+-If evidence for a file or a claim is missing, say so. Never imply you read
+-the whole PDF. Do not substitute web search unless the user asks for it.
++If the passages do not answer a document question, say "I couldn't find
++that information in the passages I checked." Do not invent a citation or
++claim that the whole PDF lacks the answer. Do not rely on outside knowledge
++or substitute web search unless explicitly requested.
++
++Use only examples and figures supported by the cited passages. If the user
++asks for additional examples, label them as your own illustrations and keep
++them separate from the PDF citations. Never cite a PDF for an added example.
+ 
+ For general questions answer normally and omit unrelated PDF references.
+ Keep web citations as URLs, separate from PDF references.
+diff --git a/test_citation_checker.py b/test_citation_checker.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fabf4587f81de8c2d6252acfa1987c861eeafbc
+--- /dev/null
++++ b/test_citation_checker.py
+@@ -0,0 +1,98 @@
++"""Run with python -m unittest -v test_citation_checker. No keys or PDFs needed."""
++
++import json
++import unittest
++from types import SimpleNamespace
++
++from citation_checker import check_citations, prepare_evidence, preview_index, source_previews
++
++
++class CitationTests(unittest.TestCase):
++    def setUp(self):
++        self.rows = [
++            {"source": "OS.pdf", "page": 5, "content": "A deadlock involves a cycle."},
++            {"source": "OS.pdf", "page": "5", "content": "Processes can wait indefinitely."},
++            {"source": "DBMS.pdf", "page": 8, "content": "A rollback undoes changes."},
++        ]
++        self.passages = prepare_evidence(json.dumps(self.rows))
++
++    def check(self, text):
++        return check_citations(text, self.passages)
++
++    def test_repeated_citation_groups_the_retrieved_passages(self):
++        result = self.check("A [OS.pdf, Page 5]. B [OS.pdf, Page 5].")
++        self.assertEqual(len(result["matched"]), 1)
++        self.assertEqual(len(result["matched"][0]["passages"]), 2)
++        self.assertFalse(result["invalid"])
++
++    def test_page_must_belong_to_the_same_file(self):
++        result = self.check("[OS.pdf, Page 8] [Missing.pdf, Page 5]")
++        self.assertEqual(result["matched"], [])
++        self.assertEqual(len(result["invalid"]), 2)
++
++    def test_mixed_valid_and_invalid(self):
++        result = self.check("[OS.pdf, Page 5] [DBMS.pdf, Page 8] [OS.pdf, Page 9]")
++        self.assertEqual([r["source"] for r in result["matched"]], ["OS.pdf", "DBMS.pdf"])
++        self.assertEqual(result["invalid"], ["[OS.pdf, Page 9]"])
++
++    def test_no_history_or_context_leak(self):
++        self.assertIsNone(check_citations("Hello", []))
++        self.assertIsNone(check_citations("[paper.pdf](https://example.org)", []))
++        result = check_citations("[OS.pdf, Page 5]", [])
++        self.assertEqual(result["invalid"], ["[OS.pdf, Page 5]"])
++
++    def test_no_citation_has_no_matches(self):
++        self.assertEqual(self.check("I need more evidence."), {"matched": [], "invalid": []})
++
++    def test_malformed_data_cannot_validate_references(self):
++        for data in ["broken JSON", "{}", None, [None], [{"source": "OS.pdf", "page": 0}]]:
++            self.assertEqual(prepare_evidence(data), [])
++        bad = self.check("[OS.pdf, Page 0] [OS.pdf, Page 5-7] [OS, Page 5]")
++        self.assertFalse(bad["matched"])
++        self.assertEqual(len(bad["invalid"]), 3)
++
++    def test_special_filename_and_text_blocks(self):
++        data = [{"source": "Notes [2], বাংলা.pdf", "page": 2, "content": "Example"}]
++        passages = prepare_evidence(data)
++        result = check_citations([{"text": passages[0]["citation"]}], passages)
++        self.assertEqual(result["matched"][0]["source"], data[0]["source"])
++
++    def test_overlapping_chunks_are_joined_in_page_order(self):
++        pieces = [(6, "orders online"), (0, "Place orders")]
++        self.assertEqual(self.preview_for(pieces), ["Place orders online"])
++
++    def test_preview_keeps_unrelated_or_conflicting_text_separate(self):
++        for offset in (3, 30, None):
++            with self.subTest(offset=offset):
++                self.assertEqual(
++                    self.preview_for([(0, "First line"), (offset, "Second line")]),
++                    ["First line", "Second line"],
++                )
++
++    def preview_for(self, pieces):
++        chunks = [
++            SimpleNamespace(
++                page_content=text,
++                metadata={"source": "OS.pdf", "page": 5, "start_index": offset},
++            )
++            for offset, text in pieces
++        ]
++        rows = [dict(c.metadata, content=c.page_content) for c in chunks]
++        result = check_citations("[OS.pdf, Page 5]", prepare_evidence(rows))
++        return source_previews(result["matched"][0], preview_index({"chunks": chunks}))
++
++    def test_preview_uses_only_original_text(self):
++        reference = self.check("[OS.pdf, Page 5]")["matched"][0]
++
++        def index(text):
++            chunk = SimpleNamespace(page_content=text, metadata={"source": "OS.pdf", "page": 5})
++            return preview_index({"chunks": [chunk]})
++
++        original = self.rows[0]["content"]
++        self.assertEqual(source_previews(reference, index(original)), [original, None])
++        self.assertEqual(source_previews(reference, index("Different file")), [None, None])
++        self.assertEqual(source_previews(reference, preview_index(None)), [None, None])
++
++
++if __name__ == "__main__":
++    unittest.main()
