@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from document_processor import process_pdf
+from response_timing import ResponseTimer
 
 from vector_store import (
     build_vector_store,
@@ -380,8 +381,38 @@ def render_document_upload(thread_id, locked=False):
 # 5. AGENT RESPONSE STREAMING
 # ==================================================
 
+def show_timing(timer):
+    """Show the latest answer's costs in the current Streamlit session."""
+    with st.expander("Response timing"):
+        if timer.first_text is not None:
+            st.markdown(f"First text **{timer.first_text:.2f} s**")
+        st.markdown(f"Answer finished **{timer.elapsed:.2f} s**")
+        totals = timer.breakdown()
+        if "PDF search" not in totals:
+            st.caption("No PDF search ran")
+        for label, (count, seconds) in totals.items():
+            unit = "call" if count == 1 else "calls"
+            st.caption(f"{label} · {count} {unit} · {seconds:.3f} s")
+        if timer.title is not None:
+            st.caption(f"Chat title · {timer.title:.3f} s extra")
+        st.caption(
+            "Times start when the agent runs. The answer includes model and tool time. "
+            "Parallel calls can overlap. Approval wait and title generation are excluded."
+        )
+
+
 def stream_agent_response(graph_input, thread_id):
+    timing_key = f"timing_{thread_id}"
+    if isinstance(graph_input, Command):
+        # Continue a pending request. A new browser session lacks the first part.
+        timer = st.session_state.get(timing_key)
+    else:
+        timer = ResponseTimer()
+        st.session_state[timing_key] = timer
+
     config = get_config(thread_id)
+    if timer is not None:
+        config["callbacks"] = [timer]
     status = st.empty()
     status.caption("NexusAI is thinking...")
     def response_generator():
@@ -406,6 +437,8 @@ def stream_agent_response(graph_input, thread_id):
                     and metadata.get("langgraph_node")
                     == "chat_node"
                 ):
+                    if timer is not None:
+                        timer.mark_text(chunk.content)
                     status.empty()
                     yield chunk.content
             # Track agent execution updates
@@ -444,10 +477,12 @@ def stream_agent_response(graph_input, thread_id):
                             "Waiting for your approval..."
                         )
     try:
-        response = st.write_stream(
-            response_generator()
-        )
-        return response
+        if timer is None:
+            st.write_stream(response_generator())
+        else:
+            with timer.measure_stream():
+                st.write_stream(response_generator())
+        return timer
     finally:
         status.empty()
 
@@ -623,6 +658,7 @@ def delete_chat_dialog(thread_id, title):
                     error
                 )
             else:
+                st.session_state.pop(f"timing_{thread_id}", None)
                 # Reset active conversation if deleted
                 if (
                     st.session_state["thread_id"]
@@ -773,6 +809,9 @@ for message in messages:
                 if report and report["matched"] and passages_by_page is None:
                     passages_by_page = preview_index(document)
                 show_pdf_sources(report, passages_by_page)
+                timer = st.session_state.get(f"timing_{thread_id}")
+                if message is messages[-1] and timer is not None:
+                    show_timing(timer)
 
 
 # ==================================================
@@ -914,7 +953,7 @@ if user_input and user_input.strip():
     with st.chat_message("assistant"):
         try:
             # LangGraph decides whether a search is necessary. Never checkpoint FAISS.
-            stream_agent_response(
+            timer = stream_agent_response(
                 {
                     "messages": [HumanMessage(content=user_input)],
                     "pdf_scope": scope,
@@ -933,9 +972,8 @@ if user_input and user_input.strip():
             # Generate AI conversation title
             if is_new_chat:
                 try:
-                    ai_title = generate_ai_title(
-                        user_input
-                    )
+                    with timer.measure_title():
+                        ai_title = generate_ai_title(user_input)
                     update_generated_title(
                         thread_id,
                         default_title,
