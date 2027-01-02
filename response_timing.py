@@ -10,6 +10,7 @@ class ResponseTimer(BaseCallbackHandler):
     """LangChain calls these methods at the start and end of each operation."""
 
     def __init__(self):
+        self.route = None
         self.elapsed = 0.0
         self.first_text = None
         self.title = None
@@ -47,6 +48,8 @@ class ResponseTimer(BaseCallbackHandler):
         name = (serialized or {}).get("name", "")
         if name == "search_pdfs":
             label = "PDF search"
+        elif name == "calculator":
+            label = "Calculator"
         elif name == "web_search":
             label = "Web search"
         else:

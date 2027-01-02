@@ -97,15 +97,8 @@ def search_pdfs(query: str, runtime: ToolRuntime):
     return f"Retrieved {len(rows)} PDF passages.", {"query": query, "passages": rows}
 
 
-def start_route(state):
-    scope = state.get("pdf_scope", {})
-    if scope.get("mode") == "Always" and scope.get("files"):
-        return "request_pdf"
-    return "chat_node"
-
-
 def request_pdf(state):
-    """In Always mode the first search needs no model call to plan it."""
+    """Use the original question when the router has already chosen PDF search."""
     question = state["messages"][-1]
     call = {
         "name": "search_pdfs",
@@ -116,6 +109,12 @@ def request_pdf(state):
 
 
 def search_prompt(scope, results):
+    if scope.get("excluded"):
+        return (
+            "\nThe user explicitly excluded PDF evidence for this question. "
+            "Answer independently of uploaded files. Omit PDF citations and "
+            "do not ask the user to upload or enable documents."
+        )
     if not scope.get("files"):
         return (
             "\nPDF search is off or there are no PDFs in this chat. "

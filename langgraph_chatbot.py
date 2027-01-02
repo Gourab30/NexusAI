@@ -18,6 +18,7 @@ from langchain_core.messages import (
 )
 
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -27,9 +28,10 @@ from langgraph.types import interrupt, Command
 
 from agentic_rag import (
     ROUTE_KEY, can_search, current_turn, pdf_results, request_pdf,
-    search_pdfs, search_prompt, start_route, tool_activity,
+    search_pdfs, search_prompt, tool_activity,
 )
-from tools import tools
+from query_router import choose_route
+from tools import calculator, tools
 from citation_checker import METADATA_KEY, check_citations, prepare_evidence
 
 load_dotenv()
@@ -57,6 +59,7 @@ class ChatState(TypedDict):
         add_messages
     ]
 
+    query_route: NotRequired[str]
     pdf_scope: NotRequired[dict]
     document_context: NotRequired[str]  # For approvals paused before this upgrade.
 
@@ -83,6 +86,35 @@ Guidelines:
 """
 
 
+def route_question(state: ChatState, config: RunnableConfig):
+    """Run once per new user question. Approval resumes continue after this node."""
+    question = state["messages"][-1].content
+    route, args = choose_route(question, state.get("pdf_scope", {}))
+    updates = {"query_route": route}
+
+    if route == "skip_pdf":
+        # Both tool binding and the search tool itself check this scope. The next
+        # user message supplies its own scope from the sidebar.
+        updates["pdf_scope"] = {"excluded": True}
+        updates["document_context"] = ""
+    elif route == "greeting":
+        updates["messages"] = [AIMessage(
+            content="Hello! How can I help you today?", response_metadata={ROUTE_KEY: []}
+        )]
+    elif route == "calculator":
+        # Use the existing calculator with typed arguments, never execute user code.
+        raw = calculator.invoke(args, config=config)
+        try:
+            answer = format(float(raw), ".15g")
+        except ValueError:
+            answer = raw  # For example, division by zero.
+        updates["messages"] = [AIMessage(
+            content=answer, response_metadata={ROUTE_KEY: ["Calculator"]}
+        )]
+
+    return updates
+
+
 # 5. Chat node
 
 def chat_node(state: ChatState):
@@ -107,6 +139,12 @@ def chat_node(state: ChatState):
         m for m in history[:len(history) - len(turn)]
         if isinstance(m, HumanMessage) or (isinstance(m, AIMessage) and not m.tool_calls)
     ]
+    if scope.get("excluded"):
+        # Keep preceding questions to resolve the topic, but omit PDF-based replies.
+        previous = [
+            m for m in previous
+            if not isinstance(m, AIMessage) or not m.response_metadata.get(METADATA_KEY)
+        ]
     active = [
         m.model_copy(update={"artifact": None}) if isinstance(m, ToolMessage) else m
         for m in turn
@@ -275,6 +313,7 @@ graph = StateGraph(ChatState)
 
 # 10. Register nodes
 
+graph.add_node("route_question", route_question)
 graph.add_node("chat_node", chat_node)
 
 graph.add_node("request_pdf", request_pdf)
@@ -291,7 +330,19 @@ graph.add_node("tool_router", lambda state: {})
 
 # 11. Starting edge
 
-graph.add_conditional_edges(START, start_route, ["request_pdf", "chat_node"])
+graph.add_edge(START, "route_question")
+graph.add_conditional_edges(
+    "route_question",
+    lambda state: state["query_route"],
+    {
+        "greeting": END,
+        "calculator": END,
+        "pdf": "request_pdf",
+        "always": "request_pdf",
+        "skip_pdf": "chat_node",
+        "model": "chat_node",
+    },
+)
 graph.add_edge("request_pdf", "tools")
 
 

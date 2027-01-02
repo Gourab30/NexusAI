@@ -45,7 +45,7 @@ class TimingTests(unittest.TestCase):
         t.on_chat_model_start({}, [], run_id=4)
         t.on_llm_end(None, run_id=4)
         self.assertEqual(t.breakdown(), {
-            "Groq": (2, 4), "PDF search": (1, 4), "Other tools": (1, 1)
+            "Groq": (2, 4), "PDF search": (1, 4), "Calculator": (1, 1)
         })
         self.assertNotIn("secret", str(vars(t)))
 

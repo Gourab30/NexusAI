@@ -8,6 +8,7 @@ from pathlib import Path
 
 from document_processor import process_pdf
 from response_timing import ResponseTimer
+from query_router import LOCAL_ROUTES, ROUTE_LABELS
 
 from vector_store import (
     build_vector_store,
@@ -320,8 +321,9 @@ def render_document_upload(thread_id, locked=False):
         mode = st.radio(
             "PDF search", ["Auto", "Always", "Off"], horizontal=True,
             key=f"pdf_mode_{thread_id}", disabled=locked,
-            help="Auto lets the agent choose. Always searches before every answer. "
-                 "Off skips new searches and keeps previous chat messages."
+            help="Auto handles clear requests first and asks the model about the rest. "
+                 "Always searches first. Off disables PDF search. A request like "
+                 "'without using my PDF' skips retrieval for that question."
         )
         if count > 1:
             selected_documents = st.multiselect(
@@ -384,10 +386,14 @@ def render_document_upload(thread_id, locked=False):
 def show_timing(timer):
     """Show the latest answer's costs in the current Streamlit session."""
     with st.expander("Response timing"):
+        if timer.route in ROUTE_LABELS:
+            st.caption("Routing · " + ROUTE_LABELS[timer.route])
         if timer.first_text is not None:
             st.markdown(f"First text **{timer.first_text:.2f} s**")
         st.markdown(f"Answer finished **{timer.elapsed:.2f} s**")
         totals = timer.breakdown()
+        if timer.route in LOCAL_ROUTES and "Groq" not in totals:
+            st.caption("Groq · 0 calls")
         if "PDF search" not in totals:
             st.caption("No PDF search ran")
         for label, (count, seconds) in totals.items():
@@ -434,8 +440,7 @@ def stream_agent_response(graph_input, thread_id):
                         "tool_call_chunks",
                         []
                     )
-                    and metadata.get("langgraph_node")
-                    == "chat_node"
+                    and metadata.get("langgraph_node") in ("chat_node", "route_question")
                 ):
                     if timer is not None:
                         timer.mark_text(chunk.content)
@@ -447,7 +452,10 @@ def stream_agent_response(graph_input, thread_id):
                     continue
                 for node_name, update in data.items():
                     # Detect tool requests
-                    if node_name == "chat_node":
+                    if node_name == "route_question":
+                        if timer is not None and isinstance(update, dict):
+                            timer.route = update.get("query_route")
+                    elif node_name == "chat_node":
                         if not isinstance(update, dict):
                             continue
                         for message in update.get(
@@ -969,8 +977,8 @@ if user_input and user_input.strip():
             if new_chat:
                 st.button("Back to chat", key="return_to_chat")
         else:
-            # Generate AI conversation title
-            if is_new_chat:
+            # Keep the local fallback title for a greeting or calculation.
+            if is_new_chat and timer.route not in LOCAL_ROUTES:
                 try:
                     with timer.measure_title():
                         ai_title = generate_ai_title(user_input)

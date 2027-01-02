@@ -18,6 +18,7 @@ from langgraph.types import Command
 import vector_store
 from agentic_rag import ROUTE_KEY, pdf_scope, search_pdfs
 from citation_checker import METADATA_KEY
+from response_timing import ResponseTimer
 
 
 def request(name="search_pdfs", **args):
@@ -74,18 +75,102 @@ class AgentTests(unittest.TestCase):
         return [t.name for t in self.model.bind_tools.call_args_list[index].args[0]]
 
     def test_direct_answer_skips_search_even_with_pdfs(self):
-        answer = self.ask("Hello", reply("Hi"))
+        answer = self.ask("Hello, how are you?", reply("Hi"))
         self.assertIn("search_pdfs", self.bound())
         self.assertEqual(answer.response_metadata[ROUTE_KEY], [])
         self.assertNotIn(METADATA_KEY, answer.response_metadata)
         self.embed.assert_not_called()
 
     def test_calculator_does_not_search_documents(self):
-        answer = self.ask("12 * 5", request("calculator", a=12, b=5, operation="multiply"),
+        answer = self.ask("Explain twelve times five",
+                          request("calculator", a=12, b=5, operation="multiply"),
                           reply("60"))
         self.assertEqual(self.model.invoke.call_args.args[0][-1].content, "60.0")
         self.assertEqual(answer.response_metadata[ROUTE_KEY], ["Calculator"])
         self.embed.assert_not_called()
+
+    def test_local_answers_skip_the_model_and_survive_reload(self):
+        timer = ResponseTimer()
+        self.config["callbacks"] = [timer]
+        greeting = self.ask("Hello!")
+        self.assertIn("Hello", greeting.content)
+        answer = self.ask("What is 234 × 56?")
+        self.assertEqual(answer.content, "13104")
+        self.assertEqual(answer.response_metadata[ROUTE_KEY], ["Calculator"])
+        self.assertEqual(timer.breakdown()["Calculator"][0], 1)
+        self.assertNotIn("Groq", timer.breakdown())
+        self.model.invoke.assert_not_called()
+        self.embed.assert_not_called()
+        saved = self.graph.get_state(self.config).values["messages"]
+        self.assertEqual([m.content for m in saved if isinstance(m, AIMessage)],
+                         [greeting.content, "13104"])
+
+    def test_local_zero_division_and_decimals(self):
+        self.assertIn("Division by zero", self.ask("Calculate 8 / 0").content)
+        self.assertEqual(self.ask("0.1 + 0.2").content, "0.3")
+        self.model.invoke.assert_not_called()
+
+    def test_explicit_pdf_goes_to_retrieval_before_the_model(self):
+        question = "What is B2B according to my PDF?"
+        answer = self.ask(question, reply("Business trading [Shop.pdf, Page 1]"),
+                          selected=["Shop.pdf"])
+        self.embed.assert_called_once_with([question])
+        self.model.invoke.assert_called_once()
+        prompt = self.model.invoke.call_args.args[0][0].content
+        self.assertIn("SAMPLE-42", prompt)
+        self.assertNotIn("PRIVATE-99", prompt)
+        self.assertEqual(len(answer.response_metadata[METADATA_KEY]["matched"]), 1)
+        self.assertEqual(answer.response_metadata[ROUTE_KEY], ["PDF search"])
+
+    def test_follow_up_still_uses_the_model_and_a_rewritten_query(self):
+        self.ask("Summarise my document", reply("B2B [Shop.pdf, Page 1]"))
+        self.model.invoke.reset_mock()
+        self.embed.reset_mock()
+        self.ask("What are its advantages?", request(query="advantages of B2B"),
+                 reply("See [Shop.pdf, Page 1]"))
+        self.embed.assert_called_once_with(["advantages of B2B"])
+        self.assertEqual(self.model.invoke.call_count, 2)
+
+    def test_explicit_opt_out_wins_over_always_for_just_one_question(self):
+        self.ask("Summarize my PDF", reply("PAST_QUOTE [Shop.pdf, Page 1]"))
+        self.embed.reset_mock()
+        self.ask("Explain without using my PDF", reply("General answer"), mode="Always")
+        self.assertNotIn("search_pdfs", self.bound())
+        self.assertNotIn("PAST_QUOTE", str(self.model.invoke.call_args))
+        self.embed.assert_not_called()
+        self.ask("Compare the files", reply("[Shop.pdf, Page 1]"), mode="Always")
+        self.embed.assert_called_once()
+
+    def test_opt_out_blocks_even_an_unexpected_pdf_call(self):
+        self.ask("Do not use my uploaded PDF", request(query="B2B"), reply("OK"))
+        self.assertNotIn("search_pdfs", self.bound(0))
+        self.assertNotIn("search_pdfs", self.bound(1))
+        self.embed.assert_not_called()
+
+    def test_explicit_pdf_request_respects_off_and_missing_files(self):
+        self.ask("Summarize my PDF", reply("Enable search."), mode="Off")
+        self.assertNotIn("search_pdfs", self.bound())
+        self.doc = None
+        self.ask("Summarize my PDF", reply("Upload a file."))
+        self.assertNotIn("search_pdfs", self.bound())
+        self.embed.assert_not_called()
+
+    def test_exclusion_survives_web_approval_pause(self):
+        self.ask("Search online without using my PDF", request("web_search", query="B2B"))
+        self.web.assert_not_called()
+        self.assertNotIn("search_pdfs", self.bound())
+        self.model.invoke.side_effect = [reply("No results.")]
+        self.graph.invoke(Command(resume={"approved": True}), self.config)
+        self.web.return_value.text.assert_called_once()
+        self.assertNotIn("search_pdfs", self.bound())
+        self.embed.assert_not_called()
+
+    def test_auto_pdf_retry_shares_the_existing_limit(self):
+        self.ask("According to my PDF, explain B2B", request(query="business trading"),
+                 reply("B2B [Shop.pdf, Page 1]"))
+        self.assertEqual(self.embed.call_count, 2)
+        self.assertEqual(self.model.invoke.call_count, 2)
+        self.assertNotIn("search_pdfs", self.bound())
 
     def test_model_can_choose_query_but_not_paths_files_or_thread(self):
         schema = convert_to_openai_tool(search_pdfs)["function"]["parameters"]
@@ -109,7 +194,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(answer.response_metadata[METADATA_KEY]["matched"]), 2)
 
     def test_off_and_no_document_do_not_offer_search(self):
-        self.ask("Hi", reply("Hi"), mode="Off")
+        self.ask("What is a PDF?", reply("A file format."), mode="Off")
         self.assertNotIn("search_pdfs", self.bound())
         self.doc = None
         self.ask("My PDF?", reply("Please add a file."))
@@ -125,7 +210,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(answer.response_metadata[METADATA_KEY]["matched"], [])
 
     def test_second_query_is_last_and_absence_keeps_receipts(self):
-        answer = self.ask("Capital in my notes?", request(query="capital of Japan"),
+        answer = self.ask("What about Japan?", request(query="capital of Japan"),
                           request(query="Japanese capital city"), reply("No answer in the excerpts."))
         self.assertEqual(self.embed.call_count, 2)
         self.assertNotIn("search_pdfs", self.bound())
